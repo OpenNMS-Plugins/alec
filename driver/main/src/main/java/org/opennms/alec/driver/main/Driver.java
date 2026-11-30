@@ -86,17 +86,23 @@ public class Driver implements EngineRegistry {
      */
     private final List<SituationHandler> externalSituationHandlers;
 
+    // initAsync() and destroy() are synchronized on this object, so one caller at a time changes the lifecycle.
+    // The initialization thread does not use that monitor, because destroy() holds it while it waits for the thread.
+    // lifecycleLock protects the fields that the initialization thread shares with initAsync() and destroy().
+    private final Object lifecycleLock = new Object();
+    // Each initAsync() and destroy() increments this value. An initialization thread with an old value must stop.
+    private long generation = 0;
     private Thread initThread;
-    private Engine engine;
+    private volatile Engine engine;
     private Timer timer;
-    private EngineFactory engineFactory;
+    private volatile EngineFactory engineFactory;
 
     // Health
     private final MetricRegistry metrics;
     private final JmxReporter jmxReporter;
     private final com.codahale.metrics.Timer ticks;
-    private long tickResolutionMs = 0;
-    private DriverState state = DriverState.CREATED;
+    private volatile long tickResolutionMs = 0;
+    private volatile DriverState state = DriverState.CREATED;
 
     public Driver(BundleContext bundleContext, AlarmDatasource alarmDatasource,
                   AlarmFeedbackDatasource alarmFeedbackDatasource, InventoryDatasource inventoryDatasource,
@@ -139,17 +145,32 @@ public class Driver implements EngineRegistry {
     }
 
     @SuppressWarnings({"java:S2142", "java:S1149"})
-    public CompletableFuture<Void> initAsync() {
+    public synchronized CompletableFuture<Void> initAsync() {
         final CompletableFuture<Void> future = new CompletableFuture<>();
-        LOG.info("Creating engine: {}", engineFactory.getNameConf());
+        if (engine != null) {
+            // A caller started a new initialization without a destroy. Stop the current instance first.
+            destroy();
+        }
+        // The initialization thread uses these local references only. A later destroy() or initAsync()
+        // replaces the fields, and must not change what this thread works on.
+        final EngineFactory factory = engineFactory;
+        LOG.info("Creating engine: {}", factory.getNameConf());
+        final Engine newEngine;
         try {
-            engine = engineFactory.createEngine(metrics);
+            newEngine = factory.createEngine(metrics);
         } catch (IllegalArgumentException e) {
             future.completeExceptionally(e);
             return future;
         }
-        // Register the handler that confirms situations that have come round trip back to this driver
-        situationDatasource.registerHandler(confirmingSituationHandler);
+        // Register the handler that confirms situations that have come round trip back to this driver.
+        // situationDatasource is a blueprint reference proxy. If its service is gone, a direct call blocks for
+        // minutes while this method holds the monitor that destroy() needs. Bound the call to keep shutdown fast.
+        if (!bestEffortServiceCall("register-confirming-handler",
+                () -> situationDatasource.registerHandler(confirmingSituationHandler))) {
+            newEngine.destroy();
+            future.completeExceptionally(new IllegalStateException("The situation datasource is not available."));
+            return future;
+        }
         // Register the situation processor responsible for accepting and processing all situations generated via the
         // engine. Wrap the core processor + any external listeners in a composite so multiple bundles can subscribe
         // (the engine itself holds only a single-slot handler reference).
@@ -168,15 +189,20 @@ public class Driver implements EngineRegistry {
         // CompositeSituationHandler for the per-callback snapshot semantics.
         LOG.debug("Driver.initAsync: wiring CompositeSituationHandler with externalSituationHandlers.size={}",
                 externalSituationHandlers.size());
-        engine.registerSituationHandler(
+        newEngine.registerSituationHandler(
                 new CompositeSituationHandler(coreProcessorForwarder, externalSituationHandlers));
 
-        timer = new Timer();
+        final Timer newTimer = new Timer();
+        final long myGeneration;
+        synchronized (lifecycleLock) {
+            myGeneration = ++generation;
+            engine = newEngine;
+            timer = newTimer;
+            state = DriverState.WAITING_FOR_DATASOURCES;
+        }
         // The get methods on the datasources may block, so we do this on a separate thread
         initThread = new Thread(() -> {
             try {
-                state = DriverState.WAITING_FOR_DATASOURCES;
-
                 // Wait for all the data sources to be ready to minimize the time between when we register handlers and
                 // the engine inits
                 LOG.info("Waiting for inventory datasource...");
@@ -192,34 +218,79 @@ public class Driver implements EngineRegistry {
                 // Register the handler that deletes situations from the engine when we see they have been deleted
                 // Only register this after the situationDatasource is ready, since we may block the callbacks
                 // while waiting for initialization otherwise
-                deletingSituationHandler = DeletingSituationHandler.newInstance(engine);
-                situationDatasource.registerHandler(deletingSituationHandler);
-
-                state = DriverState.INITIALIZING_ENGINE;
-
-                LOG.info("Retrieving inventory...");
-                final List<InventoryObject> inventory = inventoryDatasource.getInventoryAndRegisterHandler(engine);
-                LOG.info("Retrieving alarms...");
-                final List<Alarm> alarms = alarmDatasource.getAlarmsAndRegisterHandler(engine);
-                LOG.info("Retrieving alarm feedback...");
-                final List<AlarmFeedback> alarmFeedback =
-                        alarmFeedbackDatasource.getAlarmFeedbackAndRegisterHandler(engine);
-                LOG.info("Retrieving situations...");
-                final List<Situation> situations = situationDatasource.getSituations();
-                LOG.info("Initializing engine...");
-                engine.init(alarms, alarmFeedback, situations, inventory);
-
-                if (engine instanceof GraphProvider) {
-                    LOG.info("Registering graph provider...");
-                    final Hashtable<String,Object> props = new Hashtable<>();
-                    props.put("name", engineFactory.getName());
-                    graphProviderServiceRegistrationRef.set(bundleContext.registerService(GraphProvider.class.getCanonicalName(), engine, props));
+                final SituationHandler newDeletingHandler = DeletingSituationHandler.newInstance(newEngine);
+                situationDatasource.registerHandler(newDeletingHandler);
+                final boolean handlerAccepted;
+                synchronized (lifecycleLock) {
+                    handlerAccepted = generation == myGeneration;
+                    if (handlerAccepted) {
+                        deletingSituationHandler = newDeletingHandler;
+                        state = DriverState.INITIALIZING_ENGINE;
+                    }
+                }
+                if (!handlerAccepted) {
+                    // destroy() did not see this handler. Remove it here.
+                    situationDatasource.unregisterHandler(newDeletingHandler);
+                    abandonInit(future);
+                    return;
                 }
 
-                // Expose the metrics for this engine via JMX
-                jmxReporter.start();
+                LOG.info("Retrieving inventory...");
+                final List<InventoryObject> inventory = inventoryDatasource.getInventoryAndRegisterHandler(newEngine);
+                LOG.info("Retrieving alarms...");
+                final List<Alarm> alarms = alarmDatasource.getAlarmsAndRegisterHandler(newEngine);
+                LOG.info("Retrieving alarm feedback...");
+                final List<AlarmFeedback> alarmFeedback =
+                        alarmFeedbackDatasource.getAlarmFeedbackAndRegisterHandler(newEngine);
+                LOG.info("Retrieving situations...");
+                final List<Situation> situations = situationDatasource.getSituations();
+                // Always initialize the engine after the handlers are registered. The engine blocks its
+                // callbacks until initialization is complete, and a blocked callback stops the datasource.
+                LOG.info("Initializing engine...");
+                newEngine.init(alarms, alarmFeedback, situations, inventory);
+
+                ServiceRegistration<?> graphProviderRegistration = null;
+                if (newEngine instanceof GraphProvider) {
+                    LOG.info("Registering graph provider...");
+                    final Hashtable<String,Object> props = new Hashtable<>();
+                    props.put("name", factory.getName());
+                    graphProviderRegistration = bundleContext.registerService(
+                            GraphProvider.class.getCanonicalName(), newEngine, props);
+                }
+
+                // Engine initialization can ignore the interrupt from destroy(). Start the ticks only if this
+                // thread still belongs to the current lifecycle. The lock makes the check and the start atomic.
+                final boolean started;
+                synchronized (lifecycleLock) {
+                    started = generation == myGeneration;
+                    if (started) {
+                        graphProviderServiceRegistrationRef.set(graphProviderRegistration);
+                        // Expose the metrics for this engine via JMX
+                        jmxReporter.start();
+                        tickResolutionMs = newEngine.getTickResolutionMs();
+                        newTimer.scheduleAtFixedRate(new TimerTask() {
+                            @Override
+                            public void run() {
+                                Thread.currentThread().setName("ALEC Driver Tick -- " + factory.getParameters());
+                                try (com.codahale.metrics.Timer.Context context = ticks.time()) {
+                                    newEngine.tick(System.currentTimeMillis());
+                                } catch (Exception e) {
+                                    LOG.error("Tick failed with exception.", e);
+                                }
+                            }
+                        }, 0, tickResolutionMs);
+                        state = DriverState.RUNNING;
+                    }
+                }
+                if (!started) {
+                    if (graphProviderRegistration != null) {
+                        graphProviderRegistration.unregister();
+                    }
+                    abandonInit(future);
+                    return;
+                }
             } catch (Exception e) {
-                if (e.getCause() instanceof InterruptedException) {
+                if (e instanceof InterruptedException || e.getCause() instanceof InterruptedException) {
                     LOG.warn("Initialization was interrupted.");
                     Thread.currentThread().interrupt();
                 } else {
@@ -228,24 +299,10 @@ public class Driver implements EngineRegistry {
                 future.completeExceptionally(e);
                 return;
             }
-            LOG.info("Initialization successful. Scheduling ticks every {}ms", engine.getTickResolutionMs());
-
-            tickResolutionMs = engine.getTickResolutionMs();
-            timer.scheduleAtFixedRate(new TimerTask() {
-                @Override
-                public void run() {
-                    Thread.currentThread().setName("ALEC Driver Tick -- " + engineFactory.getParameters());
-                    try (com.codahale.metrics.Timer.Context context = ticks.time()) {
-                        engine.tick(System.currentTimeMillis());
-                    } catch (Exception e) {
-                        LOG.error("Tick failed with exception.", e);
-                    }
-                }
-            }, 0, tickResolutionMs);
-            state = DriverState.RUNNING;
+            LOG.info("Initialization successful. Scheduled ticks every {}ms", newEngine.getTickResolutionMs());
             future.complete(null);
         });
-        initThread.setName(String.format("ALEC Driver Startup [%s]", engineFactory.getNameConf()));
+        initThread.setName(String.format("ALEC Driver Startup [%s]", factory.getNameConf()));
         initThread.setUncaughtExceptionHandler((th,ex) -> {
             LOG.error("Initialization failed with uncaught exception.", ex);
             future.completeExceptionally(ex);
@@ -254,13 +311,25 @@ public class Driver implements EngineRegistry {
         return future;
     }
 
-    public void destroy() {
-        state = DriverState.DESTROYING;
-        // Stop the (non-daemon) tick timer FIRST so no new engine work starts
-        // while we tear down, and so it can never outlive a slow destroy.
-        if (timer != null) {
-            timer.cancel();
-            timer = null;
+    private static void abandonInit(CompletableFuture<Void> future) {
+        LOG.info("A later destroy or initialization replaced this initialization. Stopping it.");
+        future.cancel(false);
+    }
+
+    public synchronized void destroy() {
+        final SituationHandler deletingHandler;
+        synchronized (lifecycleLock) {
+            // An initialization thread that is still in progress must not start ticks after this point.
+            generation++;
+            state = DriverState.DESTROYING;
+            // Stop the (non-daemon) tick timer FIRST so no new engine work starts
+            // while we tear down, and so it can never outlive a slow destroy.
+            if (timer != null) {
+                timer.cancel();
+                timer = null;
+            }
+            deletingHandler = deletingSituationHandler;
+            deletingSituationHandler = null;
         }
         // situationDatasource is a blueprint reference proxy: when the
         // datasource bundle has already stopped (bundle stop order during a
@@ -270,8 +339,10 @@ public class Driver implements EngineRegistry {
         // the unregistrations best-effort and bounded: instant when the
         // service is up, abandoned after 5s when it is gone (the datasource is
         // being torn down with its handler list anyway).
-        bestEffortServiceCall("unregister-deleting-handler",
-                () -> situationDatasource.unregisterHandler(deletingSituationHandler));
+        if (deletingHandler != null) {
+            bestEffortServiceCall("unregister-deleting-handler",
+                    () -> situationDatasource.unregisterHandler(deletingHandler));
+        }
         bestEffortServiceCall("unregister-confirming-handler",
                 () -> situationDatasource.unregisterHandler(confirmingSituationHandler));
 
@@ -308,13 +379,15 @@ public class Driver implements EngineRegistry {
      * proxy would otherwise block for Aries' 5-minute damping timeout and
      * stall the framework's bundle-stop cascade; the daemon thread cannot keep
      * the JVM alive, so shutdown proceeds after the bound.
+     *
+     * @return true if the call completed within the bound
      */
-    private static void bestEffortServiceCall(String description, Runnable serviceCall) {
+    private static boolean bestEffortServiceCall(String description, Runnable serviceCall) {
         Thread t = new Thread(() -> {
             try {
                 serviceCall.run();
             } catch (Exception e) {
-                LOG.debug("Best-effort shutdown call '{}' failed: {}", description, e.getMessage());
+                LOG.debug("Best-effort service call '{}' failed: {}", description, e.getMessage());
             }
         }, "alec-destroy-" + description);
         t.setDaemon(true);
@@ -325,9 +398,11 @@ public class Driver implements EngineRegistry {
             Thread.currentThread().interrupt();
         }
         if (t.isAlive()) {
-            LOG.warn("Best-effort shutdown call '{}' did not complete within 5 seconds "
+            LOG.warn("Best-effort service call '{}' did not complete within 5 seconds "
                     + "(backing service likely already unregistered); abandoning it", description);
+            return false;
         }
+        return true;
     }
 
     DriverState getState() {

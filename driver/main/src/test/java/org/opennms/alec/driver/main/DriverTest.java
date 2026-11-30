@@ -29,19 +29,35 @@
 package org.opennms.alec.driver.main;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 import org.junit.Test;
+import org.opennms.alec.datasource.api.Alarm;
 import org.opennms.alec.datasource.api.AlarmDatasource;
+import org.opennms.alec.datasource.api.AlarmFeedback;
 import org.opennms.alec.datasource.api.AlarmFeedbackDatasource;
 import org.opennms.alec.datasource.api.InventoryDatasource;
+import org.opennms.alec.datasource.api.InventoryObject;
+import org.opennms.alec.datasource.api.Situation;
 import org.opennms.alec.datasource.api.SituationDatasource;
+import org.opennms.alec.engine.api.Engine;
 import org.opennms.alec.engine.api.EngineFactory;
 import org.opennms.alec.processor.api.SituationProcessor;
 import org.opennms.alec.processor.api.SituationProcessorFactory;
@@ -78,5 +94,108 @@ public class DriverTest {
 
         // Clean-up
         driver.destroy();
+    }
+
+    /**
+     * A re-initialization that starts during a slow engine initialization must not break the driver.
+     * The engine initialization ignores the interrupt from destroy(), as a large DBSCAN graph does.
+     */
+    @Test(timeout = 30000)
+    public void canReinitializeWhileEngineInitIsInProgress()
+            throws InterruptedException, ExecutionException, TimeoutException {
+        BlockingInitEngine slowEngine = new BlockingInitEngine();
+        TickLoggingEngine nextEngine = new TickLoggingEngine();
+        EngineFactory engineFactory = mock(EngineFactory.class);
+        when(engineFactory.createEngine(any(MetricRegistry.class))).thenReturn(slowEngine, nextEngine);
+        SituationProcessorFactory situationProcessorFactory = mock(SituationProcessorFactory.class);
+        when(situationProcessorFactory.getInstance()).thenReturn(mock(SituationProcessor.class));
+        AlarmDatasource alarmDatasource = mock(AlarmDatasource.class);
+        AlarmFeedbackDatasource alarmFeedbackDatasource = mock(AlarmFeedbackDatasource.class);
+        InventoryDatasource inventoryDatasource = mock(InventoryDatasource.class);
+        Driver driver = new Driver(mock(BundleContext.class), alarmDatasource, alarmFeedbackDatasource,
+                inventoryDatasource, mock(SituationDatasource.class), engineFactory, situationProcessorFactory);
+
+        // Start the first initialization and wait until the engine initialization is in progress
+        CompletableFuture<Void> firstInit = driver.initAsync();
+        assertThat(slowEngine.initStarted.await(10, TimeUnit.SECONDS), is(true));
+
+        // Re-initialize the driver as the REST service does
+        CompletableFuture<CompletableFuture<Void>> restart = CompletableFuture.supplyAsync(() -> {
+            driver.destroy();
+            return driver.initAsync();
+        });
+        waitUntil(() -> driver.getState() == DriverState.DESTROYING);
+
+        // Let the first engine initialization complete while destroy() waits for it
+        slowEngine.initCanComplete.countDown();
+        restart.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
+
+        // The first initialization stopped without an error, and only the new engine gets ticks
+        assertThat(firstInit.isCancelled(), is(true));
+        assertThat(driver.getState(), equalTo(DriverState.RUNNING));
+        waitUntil(() -> nextEngine.getTicks().size() >= 2);
+        assertThat(slowEngine.getTicks(), empty());
+
+        driver.destroy();
+    }
+
+    /**
+     * A situation datasource that does not answer must not hold the driver monitor that destroy() needs.
+     */
+    @Test(timeout = 30000)
+    public void failsInitializationWhenSituationDatasourceDoesNotAnswer() throws InterruptedException {
+        CountDownLatch releaseDatasource = new CountDownLatch(1);
+        SituationDatasource situationDatasource = mock(SituationDatasource.class);
+        doAnswer(invocation -> {
+            releaseDatasource.await();
+            return null;
+        }).when(situationDatasource).registerHandler(any());
+        Engine engine = mock(Engine.class);
+        EngineFactory engineFactory = mock(EngineFactory.class);
+        when(engineFactory.createEngine(any(MetricRegistry.class))).thenReturn(engine);
+        SituationProcessorFactory situationProcessorFactory = mock(SituationProcessorFactory.class);
+        when(situationProcessorFactory.getInstance()).thenReturn(mock(SituationProcessor.class));
+        Driver driver = new Driver(mock(BundleContext.class), mock(AlarmDatasource.class),
+                mock(AlarmFeedbackDatasource.class), mock(InventoryDatasource.class), situationDatasource,
+                engineFactory, situationProcessorFactory);
+
+        try {
+            CompletableFuture<Void> init = driver.initAsync();
+            assertThat(init.isCompletedExceptionally(), is(true));
+            verify(engine).destroy();
+            assertThat(driver.getEngines(), empty());
+            // destroy() must not wait for the blocked registration
+            driver.destroy();
+        } finally {
+            releaseDatasource.countDown();
+        }
+    }
+
+    private static void waitUntil(BooleanSupplier condition) throws InterruptedException {
+        final long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(10);
+        while (!condition.getAsBoolean()) {
+            assertThat("Condition was not true in 10 seconds.", System.currentTimeMillis() < deadline, is(true));
+            Thread.sleep(20);
+        }
+    }
+
+    private static class BlockingInitEngine extends TickLoggingEngine {
+        private final CountDownLatch initStarted = new CountDownLatch(1);
+        private final CountDownLatch initCanComplete = new CountDownLatch(1);
+
+        @Override
+        public void init(List<Alarm> alarms, List<AlarmFeedback> alarmFeedback, List<Situation> situations,
+                         List<InventoryObject> inventory) {
+            initStarted.countDown();
+            // Ignore interrupts until the test releases the latch
+            boolean released = false;
+            while (!released) {
+                try {
+                    released = initCanComplete.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    // continue to wait
+                }
+            }
+        }
     }
 }
