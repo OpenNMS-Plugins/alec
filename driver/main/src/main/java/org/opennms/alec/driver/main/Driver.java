@@ -30,6 +30,7 @@ package org.opennms.alec.driver.main;
 
 import static com.codahale.metrics.MetricRegistry.name;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Hashtable;
@@ -202,6 +203,8 @@ public class Driver implements EngineRegistry {
         }
         // The get methods on the datasources may block, so we do this on a separate thread
         initThread = new Thread(() -> {
+            boolean engineRegistered = false;
+            boolean engineInitCalled = false;
             try {
                 // Wait for all the data sources to be ready to minimize the time between when we register handlers and
                 // the engine inits
@@ -236,6 +239,7 @@ public class Driver implements EngineRegistry {
                 }
 
                 LOG.info("Retrieving inventory...");
+                engineRegistered = true;
                 final List<InventoryObject> inventory = inventoryDatasource.getInventoryAndRegisterHandler(newEngine);
                 LOG.info("Retrieving alarms...");
                 final List<Alarm> alarms = alarmDatasource.getAlarmsAndRegisterHandler(newEngine);
@@ -247,6 +251,7 @@ public class Driver implements EngineRegistry {
                 // Always initialize the engine after the handlers are registered. The engine blocks its
                 // callbacks until initialization is complete, and a blocked callback stops the datasource.
                 LOG.info("Initializing engine...");
+                engineInitCalled = true;
                 newEngine.init(alarms, alarmFeedback, situations, inventory);
 
                 ServiceRegistration<?> graphProviderRegistration = null;
@@ -286,6 +291,8 @@ public class Driver implements EngineRegistry {
                     if (graphProviderRegistration != null) {
                         graphProviderRegistration.unregister();
                     }
+                    // destroy() can complete before this thread registers the engine. Remove the engine here.
+                    unregisterEngineFromDatasources(newEngine);
                     abandonInit(future);
                     return;
                 }
@@ -295,6 +302,9 @@ public class Driver implements EngineRegistry {
                     Thread.currentThread().interrupt();
                 } else {
                     LOG.error("Initialization failed with exception.", e);
+                }
+                if (engineRegistered) {
+                    removeFailedEngine(newEngine, engineInitCalled);
                 }
                 future.completeExceptionally(e);
                 return;
@@ -364,6 +374,8 @@ public class Driver implements EngineRegistry {
             serviceRegistration.unregister();
         }
         if (engine != null) {
+            // The datasources hold a reference to the engine and send it all events until it is unregistered.
+            unregisterEngineFromDatasources(engine);
             engine.destroy();
             engine = null;
         }
@@ -374,35 +386,71 @@ public class Driver implements EngineRegistry {
     }
 
     /**
-     * Run a best-effort cleanup call against a blueprint service-reference
-     * proxy on a bounded daemon thread. If the backing service is gone the
-     * proxy would otherwise block for Aries' 5-minute damping timeout and
-     * stall the framework's bundle-stop cascade; the daemon thread cannot keep
-     * the JVM alive, so shutdown proceeds after the bound.
-     *
-     * @return true if the call completed within the bound
+     * Remove an engine from the datasources after its initialization failed.
      */
-    private static boolean bestEffortServiceCall(String description, Runnable serviceCall) {
-        Thread t = new Thread(() -> {
+    private void removeFailedEngine(Engine failedEngine, boolean engineInitCalled) {
+        if (!engineInitCalled) {
+            // An engine can block its callbacks until init() is complete. A blocked callback stops the
+            // datasource and prevents the unregistration. Call init() with no data to release the callbacks.
             try {
-                serviceCall.run();
+                failedEngine.init(Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
+                        Collections.emptyList());
             } catch (Exception e) {
-                LOG.debug("Best-effort service call '{}' failed: {}", description, e.getMessage());
+                LOG.warn("Could not release the callbacks of the failed engine: {}", e.getMessage());
             }
-        }, "alec-destroy-" + description);
-        t.setDaemon(true);
-        t.start();
-        try {
-            t.join(TimeUnit.SECONDS.toMillis(5));
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
-        if (t.isAlive()) {
+        unregisterEngineFromDatasources(failedEngine);
+    }
+
+    private void unregisterEngineFromDatasources(Engine engineToRemove) {
+        bestEffortServiceCall("unregister-engine-handlers",
+                () -> inventoryDatasource.unregisterHandler(engineToRemove),
+                () -> alarmDatasource.unregisterHandler(engineToRemove),
+                () -> alarmFeedbackDatasource.unregisterHandler(engineToRemove));
+    }
+
+    /**
+     * Run best-effort cleanup calls against blueprint service-reference
+     * proxies on bounded daemon threads. If the backing service is gone the
+     * proxy would otherwise block for Aries' 5-minute damping timeout and
+     * stall the framework's bundle-stop cascade; the daemon threads cannot keep
+     * the JVM alive, so shutdown proceeds after the bound. The calls run in
+     * parallel and share one 5-second bound.
+     *
+     * @return true if all calls completed within the bound
+     */
+    private static boolean bestEffortServiceCall(String description, Runnable... serviceCalls) {
+        final List<Thread> threads = new ArrayList<>();
+        for (Runnable serviceCall : serviceCalls) {
+            Thread t = new Thread(() -> {
+                try {
+                    serviceCall.run();
+                } catch (Exception e) {
+                    LOG.debug("Best-effort service call '{}' failed: {}", description, e.getMessage());
+                }
+            }, "alec-destroy-" + description);
+            t.setDaemon(true);
+            t.start();
+            threads.add(t);
+        }
+        final long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        boolean completed = true;
+        for (Thread t : threads) {
+            final long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            try {
+                if (remainingMs > 0) {
+                    t.join(remainingMs);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            completed &= !t.isAlive();
+        }
+        if (!completed) {
             LOG.warn("Best-effort service call '{}' did not complete within 5 seconds "
                     + "(backing service likely already unregistered); abandoning it", description);
-            return false;
         }
-        return true;
+        return completed;
     }
 
     DriverState getState() {

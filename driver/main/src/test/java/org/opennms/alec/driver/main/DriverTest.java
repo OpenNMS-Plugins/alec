@@ -33,9 +33,14 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -49,6 +54,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
 import org.junit.Test;
+import org.mockito.InOrder;
 import org.opennms.alec.datasource.api.Alarm;
 import org.opennms.alec.datasource.api.AlarmDatasource;
 import org.opennms.alec.datasource.api.AlarmFeedback;
@@ -94,6 +100,11 @@ public class DriverTest {
 
         // Clean-up
         driver.destroy();
+
+        // The destroyed engine gets no more callbacks from the datasources
+        verify(alarmDatasource).unregisterHandler(tickLoggingEngine);
+        verify(alarmFeedbackDatasource).unregisterHandler(tickLoggingEngine);
+        verify(inventoryDatasource).unregisterHandler(tickLoggingEngine);
     }
 
     /**
@@ -135,6 +146,44 @@ public class DriverTest {
         assertThat(driver.getState(), equalTo(DriverState.RUNNING));
         waitUntil(() -> nextEngine.getTicks().size() >= 2);
         assertThat(slowEngine.getTicks(), empty());
+        // The replaced engine gets no more callbacks from the datasources
+        verify(alarmDatasource, atLeastOnce()).unregisterHandler(slowEngine);
+        verify(alarmFeedbackDatasource, atLeastOnce()).unregisterHandler(slowEngine);
+        verify(inventoryDatasource, atLeastOnce()).unregisterHandler(slowEngine);
+
+        driver.destroy();
+    }
+
+    /**
+     * A failure after the engine registration must not leave a blocked engine in the datasources.
+     */
+    @Test(timeout = 30000)
+    public void removesEngineWhenInitializationFailsAfterRegistration() throws InterruptedException {
+        AlarmDatasource alarmDatasource = mock(AlarmDatasource.class);
+        AlarmFeedbackDatasource alarmFeedbackDatasource = mock(AlarmFeedbackDatasource.class);
+        InventoryDatasource inventoryDatasource = mock(InventoryDatasource.class);
+        when(alarmDatasource.getAlarmsAndRegisterHandler(any())).thenThrow(new IllegalStateException("no alarms"));
+        Engine engine = mock(Engine.class);
+        EngineFactory engineFactory = mock(EngineFactory.class);
+        when(engineFactory.createEngine(any(MetricRegistry.class))).thenReturn(engine);
+        SituationProcessorFactory situationProcessorFactory = mock(SituationProcessorFactory.class);
+        when(situationProcessorFactory.getInstance()).thenReturn(mock(SituationProcessor.class));
+        Driver driver = new Driver(mock(BundleContext.class), alarmDatasource, alarmFeedbackDatasource,
+                inventoryDatasource, mock(SituationDatasource.class), engineFactory, situationProcessorFactory);
+
+        try {
+            driver.initAsync().get(10, TimeUnit.SECONDS);
+            fail("The initialization must fail.");
+        } catch (ExecutionException | TimeoutException e) {
+            assertThat(e.getCause(), instanceOf(IllegalStateException.class));
+        }
+
+        // The engine releases its callbacks, then the driver removes it from the datasources
+        InOrder inOrder = inOrder(engine, alarmDatasource);
+        inOrder.verify(engine).init(anyList(), anyList(), anyList(), anyList());
+        inOrder.verify(alarmDatasource).unregisterHandler(engine);
+        verify(alarmFeedbackDatasource).unregisterHandler(engine);
+        verify(inventoryDatasource).unregisterHandler(engine);
 
         driver.destroy();
     }
