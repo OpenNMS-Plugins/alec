@@ -9,9 +9,13 @@
 
     <bean id="llmObjectMapper" class="com.fasterxml.jackson.databind.ObjectMapper"/>
 
-    <!-- ALEC-308: LLM token usage gauges, published by the driver bundle (best-effort). -->
+    <!--
+        ALEC-308: LLM token usage gauges, published by the driver bundle
+        (best-effort). The short timeout keeps a call from waiting on the proxy
+        (5 minutes by default) while the driver is down.
+    -->
     <reference id="llmUsageMetrics" interface="org.opennms.alec.engine.api.llm.LlmUsageMetrics"
-               availability="optional"/>
+               availability="optional" timeout="100"/>
 
     <!--
         LlmSuggestionService — calls a configured OpenAI-compatible chat

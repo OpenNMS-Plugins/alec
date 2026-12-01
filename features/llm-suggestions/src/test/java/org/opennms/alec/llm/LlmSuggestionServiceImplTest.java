@@ -263,7 +263,7 @@ public class LlmSuggestionServiceImplTest {
                 + "  \"prompt_tokens_details\":{\"cached_tokens\":1000}"
                 + "}"
                 + "}";
-        Suggestions.TokenUsage u = LlmSuggestionServiceImpl.parseResponse(json, om).getUsage();
+        org.opennms.alec.engine.api.llm.TokenUsage u = LlmSuggestionServiceImpl.parseResponse(json, om).getUsage();
         // A fully-cached 1000-token prompt is 0 uncached input + 1000 cache-read
         // — 1000 real tokens total, not 2000.
         assertThat(u.getInputTokens(), equalTo(0L));
@@ -529,8 +529,8 @@ public class LlmSuggestionServiceImplTest {
 
     @Test
     public void successfulAnalysisRecordsTokensAndACallUnderRca() throws Exception {
-        org.opennms.alec.engine.api.llm.DefaultLlmUsageMetrics gauges =
-                new org.opennms.alec.engine.api.llm.DefaultLlmUsageMetrics();
+        RecordingLlmUsageMetrics gauges =
+                new RecordingLlmUsageMetrics();
         java.util.Deque<String> bodies = new java.util.ArrayDeque<>();
         bodies.push("{\"choices\":[{\"message\":{\"tool_calls\":[{\"function\":{\"name\":\"report_suggestions\","
                 + "\"arguments\":\"{\\\"rootCauses\\\":[\\\"a\\\"],\\\"resolutions\\\":[]}\"}}]}}],"
@@ -551,8 +551,8 @@ public class LlmSuggestionServiceImplTest {
 
     @Test
     public void failedAnalysisStillCountsTheCallAndAnyBilledTokens() throws Exception {
-        org.opennms.alec.engine.api.llm.DefaultLlmUsageMetrics gauges =
-                new org.opennms.alec.engine.api.llm.DefaultLlmUsageMetrics();
+        RecordingLlmUsageMetrics gauges =
+                new RecordingLlmUsageMetrics();
         java.util.Deque<String> bodies = new java.util.ArrayDeque<>();
         // A 200 with no tool call but a usage block: billed, unusable.
         bodies.push("{\"choices\":[{\"message\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],"

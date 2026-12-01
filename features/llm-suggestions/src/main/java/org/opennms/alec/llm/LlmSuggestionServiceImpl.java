@@ -199,14 +199,13 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
         this.usageMetrics = usageMetrics;
     }
 
-    private void recordMetrics(LlmUsageMetrics.Consumer consumer, Suggestions.TokenUsage usage, boolean success) {
+    private void recordMetrics(LlmUsageMetrics.Consumer consumer, TokenUsage usage, boolean success) {
         if (usageMetrics == null) {
             return;
         }
         try {
             if (usage != null) {
-                usageMetrics.recordRound(consumer, new TokenUsage(usage.getInputTokens(), usage.getOutputTokens(),
-                        usage.getCacheReadInputTokens(), usage.getCacheCreationInputTokens()));
+                usageMetrics.recordRound(consumer, usage);
             }
             usageMetrics.recordCall(consumer, success);
         } catch (RuntimeException e) {
@@ -655,7 +654,7 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
     }
 
     /** The usage block of a response that failed to parse as an answer, if the JSON is readable at all. */
-    private Suggestions.TokenUsage safeUsage(String text) {
+    private TokenUsage safeUsage(String text) {
         try {
             return readUsage(objectMapper.readTree(text));
         } catch (IOException | RuntimeException e) {
@@ -663,10 +662,10 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
         }
     }
 
-    private static Suggestions.TokenUsage readUsage(JsonNode root) {
+    private static TokenUsage readUsage(JsonNode root) {
         JsonNode u = root.get("usage");
         if (u == null) {
-            return Suggestions.TokenUsage.empty();
+            return TokenUsage.empty();
         }
         // OpenAI reports automatically-cached input tokens under
         // prompt_tokens_details.cached_tokens — and that count is a SUBSET of
@@ -678,7 +677,7 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
         long prompt = u.path("prompt_tokens").asLong(0L);
         long cachedInput = Math.min(prompt,
                 u.path("prompt_tokens_details").path("cached_tokens").asLong(0L));
-        return new Suggestions.TokenUsage(
+        return new TokenUsage(
                 prompt - cachedInput,
                 u.path("completion_tokens").asLong(0L),
                 cachedInput,

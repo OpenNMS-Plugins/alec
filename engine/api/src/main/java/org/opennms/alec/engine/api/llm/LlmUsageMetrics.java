@@ -31,10 +31,9 @@ package org.opennms.alec.engine.api.llm;
 /**
  * Sink for LLM token usage, fed by every chat exchange ALEC makes — root
  * cause analysis, LLM clustering and the configuration-page probes. The
- * default implementation publishes the counts as Dropwizard gauges the
- * driver reports over JMX, which OpenNMS's stock JMX collection charts on
- * the node's Resource Graphs. An interface so blueprint references in other
- * bundles can proxy it.
+ * driver's implementation publishes the counts as Dropwizard gauges it
+ * reports over JMX. An interface so blueprint references in other bundles
+ * can proxy it.
  */
 public interface LlmUsageMetrics {
 

@@ -26,14 +26,23 @@
  *     http://www.opennms.com/
  *******************************************************************************/
 
-package org.opennms.alec.engine.api.llm;
+package org.opennms.alec.driver.main;
 
+import java.lang.management.ManagementFactory;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.LongAdder;
 
+import javax.management.JMException;
+import javax.management.MBeanServer;
+import javax.management.ObjectName;
+
+import org.opennms.alec.engine.api.llm.LlmUsageMetrics;
+import org.opennms.alec.engine.api.llm.TokenUsage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Meter;
@@ -41,19 +50,18 @@ import com.codahale.metrics.Metric;
 import com.codahale.metrics.MetricSet;
 
 /**
- * Cumulative LLM token usage as a Dropwizard {@link MetricSet} of gauges.
- * Published as an OSGi service by the driver's blueprint, folded by the ALEC
- * driver into the engine's JMX-reported registry and therefore charted by
- * OpenNMS's stock JMX collection ("ALEC Graph Stats") with no OpenNMS-side
- * change. Gauges only, because that collection's
- * wildcard matches the gauges type; the per-minute rates are exposed as gauges
- * too so a graph shows spend as a rate and not only a rising total.
+ * Cumulative LLM token usage. The driver owns the one instance and exposes it
+ * as the {@link LlmUsageMXBean} OpenNMS collects, under a name that does not
+ * depend on the correlation engine, and as a {@link MetricSet} for the
+ * OpenNMS metrics shell commands.
  *
  * <p>Counters reset when the bundle restarts. The durable per-call history —
  * what the settings page and the token budget use — stays in the KV usage
  * store; this is the time-series view of the same numbers.
  */
-public class DefaultLlmUsageMetrics implements LlmUsageMetrics, MetricSet {
+public class DefaultLlmUsageMetrics implements LlmUsageMetrics, LlmUsageMXBean, MetricSet {
+
+    private static final Logger LOG = LoggerFactory.getLogger(DefaultLlmUsageMetrics.class);
 
     private static final Consumer[] CONSUMERS = Consumer.values();
 
@@ -69,6 +77,7 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, MetricSet {
     public static final String TOKENS_VALIDATION = "llmTokensValidation";
     public static final String CALLS_RCA = "llmCallsRca";
     public static final String CALLS_CLUSTERING = "llmCallsClustering";
+    public static final String CALLS_VALIDATION = "llmCallsValidation";
     public static final String TOKEN_RATE_1M = "llmTokenRate1m";
     public static final String TOKEN_RATE_5M = "llmTokenRate5m";
 
@@ -114,18 +123,113 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, MetricSet {
         callsByConsumer.get(consumer == null ? Consumer.RCA : consumer).increment();
     }
 
+    /** Blueprint init-method. Usage is still recorded when the MBean cannot be registered. */
+    public void init() {
+        try {
+            MBeanServer server = ManagementFactory.getPlatformMBeanServer();
+            ObjectName name = new ObjectName(OBJECT_NAME);
+            // A previous instance of the bundle may not have cleaned up.
+            if (server.isRegistered(name)) {
+                server.unregisterMBean(name);
+            }
+            server.registerMBean(this, name);
+        } catch (JMException | RuntimeException e) {
+            LOG.warn("Could not register the LLM usage MBean {}: {}", OBJECT_NAME, e.toString());
+        }
+    }
+
+    /** Blueprint destroy-method. */
+    public void destroy() {
+        try {
+            MBeanServer server = ManagementFactory.getPlatformMBeanServer();
+            ObjectName name = new ObjectName(OBJECT_NAME);
+            if (server.isRegistered(name)) {
+                server.unregisterMBean(name);
+            }
+        } catch (JMException | RuntimeException e) {
+            LOG.warn("Could not unregister the LLM usage MBean {}: {}", OBJECT_NAME, e.toString());
+        }
+    }
+
     public long getTotalTokens() {
         return tokens.getCount();
+    }
+
+    @Override
+    public long getTokens() {
+        return tokens.getCount();
+    }
+
+    @Override
+    public long getInputTokens() {
+        return inputTokens.sum();
+    }
+
+    @Override
+    public long getOutputTokens() {
+        return outputTokens.sum();
+    }
+
+    @Override
+    public long getCacheReadTokens() {
+        return cacheReadTokens.sum();
+    }
+
+    @Override
+    public long getCacheCreationTokens() {
+        return cacheCreationTokens.sum();
+    }
+
+    @Override
+    public long getTokensRca() {
+        return getTokens(Consumer.RCA);
+    }
+
+    @Override
+    public long getTokensClustering() {
+        return getTokens(Consumer.CLUSTERING);
+    }
+
+    @Override
+    public long getTokensValidation() {
+        return getTokens(Consumer.VALIDATION);
+    }
+
+    @Override
+    public long getCallsRca() {
+        return getCalls(Consumer.RCA);
+    }
+
+    @Override
+    public long getCallsClustering() {
+        return getCalls(Consumer.CLUSTERING);
+    }
+
+    @Override
+    public long getCallsValidation() {
+        return getCalls(Consumer.VALIDATION);
+    }
+
+    @Override
+    public double getTokenRate1m() {
+        return tokens.getOneMinuteRate();
+    }
+
+    @Override
+    public double getTokenRate5m() {
+        return tokens.getFiveMinuteRate();
     }
 
     public long getTokens(Consumer consumer) {
         return tokensByConsumer.get(consumer).sum();
     }
 
+    @Override
     public long getCalls() {
         return calls.sum();
     }
 
+    @Override
     public long getFailedCalls() {
         return failedCalls.sum();
     }
@@ -149,6 +253,7 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, MetricSet {
         m.put(TOKENS_VALIDATION, (Gauge<Long>) () -> getTokens(Consumer.VALIDATION));
         m.put(CALLS_RCA, (Gauge<Long>) () -> getCalls(Consumer.RCA));
         m.put(CALLS_CLUSTERING, (Gauge<Long>) () -> getCalls(Consumer.CLUSTERING));
+        m.put(CALLS_VALIDATION, (Gauge<Long>) () -> getCalls(Consumer.VALIDATION));
         m.put(TOKEN_RATE_1M, (Gauge<Double>) tokens::getOneMinuteRate);
         m.put(TOKEN_RATE_5M, (Gauge<Double>) tokens::getFiveMinuteRate);
         return Collections.unmodifiableMap(m);

@@ -484,8 +484,8 @@ public class LlmClusterEngineTest {
 
     @Test
     public void recordUsageFeedsTheTokenUsageGauges() throws Exception {
-        org.opennms.alec.engine.api.llm.DefaultLlmUsageMetrics gauges =
-                new org.opennms.alec.engine.api.llm.DefaultLlmUsageMetrics();
+        RecordingLlmUsageMetrics gauges =
+                new RecordingLlmUsageMetrics();
         LlmClusterEngine metered = new LlmClusterEngine(new MetricRegistry(), kvStore, om, null, gauges);
         String resp = "{\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,"
                 + "\"prompt_tokens_details\":{\"cached_tokens\":200}}}";

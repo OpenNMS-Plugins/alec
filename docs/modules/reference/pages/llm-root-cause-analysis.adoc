@@ -91,24 +91,28 @@ To reduce or eliminate cost, you can:
 * Choose a less expensive model.
 * Use a xref:reference:llm-root-cause-analysis.adoc#local-llm[locally run LLM].
 
-== Usage metrics on the Resource Graphs
+== Usage metrics over JMX
 
-Every LLM token ALEC spends — by root cause analysis, by the LLM clustering engine and by the configuration page's validation probes — is counted and exposed as ALEC metrics over JMX, in the same JMX domain as the correlation engine's own gauges.
-OpenNMS's stock JMX data collection already collects that domain, so the counters appear as *ALEC Graph Stats* resource graphs of the OpenNMS node with no configuration change, and OpenNMS thresholds can alert on them.
+Every LLM token ALEC spends — by root cause analysis, by the LLM clustering engine and by the configuration page's validation probes — is counted and exposed over JMX as the attributes of one MBean, `org.opennms.alec:type=LlmUsage`.
+The name does not depend on the correlation engine in use.
 
 [cols="1,2"]
 |===
-| Gauge | Meaning
+| Attribute | Meaning
 
-| `llmTokens` | Total LLM tokens since ALEC started, all buckets and consumers.
-| `llmInputTokens`, `llmOutputTokens`, `llmCacheReadTokens`, `llmCacheCreationTokens` | Tokens by bucket, kept disjoint so they sum to `llmTokens`.
-| `llmTokensRca`, `llmTokensClustering`, `llmTokensValidation` | Tokens by consumer.
-| `llmCalls`, `llmFailedCalls`, `llmCallsRca`, `llmCallsClustering` | LLM exchanges and failures, overall and by consumer.
-| `llmTokenRate1m`, `llmTokenRate5m` | Tokens per second, one- and five-minute moving averages — the graph to watch for a runaway model.
+| `Tokens` | Total LLM tokens since ALEC started, all buckets and consumers.
+| `InputTokens`, `OutputTokens`, `CacheReadTokens`, `CacheCreationTokens` | Tokens by bucket, kept disjoint so they sum to `Tokens`.
+| `TokensRca`, `TokensClustering`, `TokensValidation` | Tokens by consumer; they sum to `Tokens`.
+| `Calls`, `FailedCalls` | LLM exchanges and failures, all consumers.
+| `CallsRca`, `CallsClustering`, `CallsValidation` | LLM exchanges by consumer; they sum to `Calls`.
+| `TokenRate1m`, `TokenRate5m` | Tokens per second, one- and five-minute moving averages.
 |===
 
-The counters reset when the ALEC bundles restart.
-The durable per-call history that the usage summary and the token budgets use is kept separately in the OpenNMS key-value store; the JMX gauges are the time-series view of the same activity.
+The totals are running counts held in memory and start again from zero when the ALEC bundles restart.
+Collect them as counters, so that a restart shows as a gap and not as a drop.
+The durable per-call history that the usage summary and the token budgets use is kept separately in the OpenNMS key-value store.
+
+Charting the MBean on the Resource Graphs needs a JMX data collection entry and graph definitions for it on the OpenNMS side; an OpenNMS version that does not ship them does not collect these metrics.
 
 == Data privacy
 

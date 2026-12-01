@@ -26,7 +26,7 @@
  *     http://www.opennms.com/
  *******************************************************************************/
 
-package org.opennms.alec.engine.api.llm;
+package org.opennms.alec.driver.main;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.hasItems;
@@ -35,6 +35,8 @@ import static org.junit.Assert.assertThat;
 import java.util.Map;
 
 import org.junit.Test;
+import org.opennms.alec.engine.api.llm.LlmUsageMetrics;
+import org.opennms.alec.engine.api.llm.TokenUsage;
 
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Metric;
@@ -44,7 +46,7 @@ public class DefaultLlmUsageMetricsTest {
     @Test
     public void exposesAllGaugesWithTheDocumentedNames() {
         Map<String, Metric> m = new DefaultLlmUsageMetrics().getMetrics();
-        assertThat(m.size(), equalTo(14));
+        assertThat(m.size(), equalTo(15));
         assertThat(m.keySet(), hasItems(
                 DefaultLlmUsageMetrics.TOKENS, DefaultLlmUsageMetrics.INPUT_TOKENS,
                 DefaultLlmUsageMetrics.OUTPUT_TOKENS, DefaultLlmUsageMetrics.CACHE_READ_TOKENS,
@@ -52,10 +54,10 @@ public class DefaultLlmUsageMetricsTest {
                 DefaultLlmUsageMetrics.FAILED_CALLS, DefaultLlmUsageMetrics.TOKENS_RCA,
                 DefaultLlmUsageMetrics.TOKENS_CLUSTERING, DefaultLlmUsageMetrics.TOKENS_VALIDATION,
                 DefaultLlmUsageMetrics.CALLS_RCA, DefaultLlmUsageMetrics.CALLS_CLUSTERING,
+                DefaultLlmUsageMetrics.CALLS_VALIDATION,
                 DefaultLlmUsageMetrics.TOKEN_RATE_1M, DefaultLlmUsageMetrics.TOKEN_RATE_5M));
         for (Metric metric : m.values()) {
-            assertThat("every metric is a gauge (the JMX collection wildcard matches gauges only)",
-                    metric instanceof Gauge, equalTo(true));
+            assertThat(metric instanceof Gauge, equalTo(true));
         }
     }
 
@@ -90,6 +92,38 @@ public class DefaultLlmUsageMetricsTest {
         assertThat(value(m, DefaultLlmUsageMetrics.FAILED_CALLS), equalTo(2L));
         assertThat(value(m, DefaultLlmUsageMetrics.CALLS_RCA), equalTo(2L));
         assertThat(value(m, DefaultLlmUsageMetrics.CALLS_CLUSTERING), equalTo(1L));
+        assertThat(value(m, DefaultLlmUsageMetrics.CALLS_VALIDATION), equalTo(1L));
+        assertThat("the per-consumer counts add up to the total",
+                value(m, DefaultLlmUsageMetrics.CALLS_RCA) + value(m, DefaultLlmUsageMetrics.CALLS_CLUSTERING)
+                        + value(m, DefaultLlmUsageMetrics.CALLS_VALIDATION),
+                equalTo(value(m, DefaultLlmUsageMetrics.CALLS)));
+    }
+
+    @Test
+    public void isReadableOverJmxUnderAFixedNameWhileInitialized() throws Exception {
+        javax.management.MBeanServer server = java.lang.management.ManagementFactory.getPlatformMBeanServer();
+        javax.management.ObjectName name = new javax.management.ObjectName("org.opennms.alec:type=LlmUsage");
+        DefaultLlmUsageMetrics metrics = new DefaultLlmUsageMetrics();
+        metrics.init();
+        try {
+            metrics.recordRound(LlmUsageMetrics.Consumer.CLUSTERING, new TokenUsage(200, 40, 10, 0));
+            metrics.recordCall(LlmUsageMetrics.Consumer.CLUSTERING, false);
+            assertThat(server.getAttribute(name, "Tokens"), equalTo((Object) 250L));
+            assertThat(server.getAttribute(name, "InputTokens"), equalTo((Object) 200L));
+            assertThat(server.getAttribute(name, "CacheReadTokens"), equalTo((Object) 10L));
+            assertThat(server.getAttribute(name, "TokensClustering"), equalTo((Object) 250L));
+            assertThat(server.getAttribute(name, "CallsClustering"), equalTo((Object) 1L));
+            assertThat(server.getAttribute(name, "FailedCalls"), equalTo((Object) 1L));
+            assertThat(server.getAttribute(name, "TokenRate1m") instanceof Double, equalTo(true));
+
+            // A second instance (bundle restart without a clean stop) takes the name over.
+            DefaultLlmUsageMetrics restarted = new DefaultLlmUsageMetrics();
+            restarted.init();
+            assertThat(server.getAttribute(name, "Tokens"), equalTo((Object) 0L));
+        } finally {
+            metrics.destroy();
+        }
+        assertThat(server.isRegistered(name), equalTo(false));
     }
 
     @SuppressWarnings("unchecked")
