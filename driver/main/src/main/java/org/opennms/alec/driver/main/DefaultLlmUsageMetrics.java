@@ -45,7 +45,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.codahale.metrics.Gauge;
-import com.codahale.metrics.Meter;
 import com.codahale.metrics.Metric;
 import com.codahale.metrics.MetricSet;
 
@@ -78,10 +77,8 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, LlmUsageMXBean, 
     public static final String CALLS_RCA = "llmCallsRca";
     public static final String CALLS_CLUSTERING = "llmCallsClustering";
     public static final String CALLS_VALIDATION = "llmCallsValidation";
-    public static final String TOKEN_RATE_1M = "llmTokenRate1m";
-    public static final String TOKEN_RATE_5M = "llmTokenRate5m";
 
-    private final Meter tokens = new Meter();
+    private final LongAdder tokens = new LongAdder();
     private final LongAdder inputTokens = new LongAdder();
     private final LongAdder outputTokens = new LongAdder();
     private final LongAdder cacheReadTokens = new LongAdder();
@@ -104,9 +101,7 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, LlmUsageMXBean, 
             return;
         }
         long total = usage.getTotalTokens();
-        if (total > 0) {
-            tokens.mark(total);
-        }
+        tokens.add(total);
         inputTokens.add(usage.getInputTokens());
         outputTokens.add(usage.getOutputTokens());
         cacheReadTokens.add(usage.getCacheReadInputTokens());
@@ -152,12 +147,12 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, LlmUsageMXBean, 
     }
 
     public long getTotalTokens() {
-        return tokens.getCount();
+        return tokens.sum();
     }
 
     @Override
     public long getTokens() {
-        return tokens.getCount();
+        return tokens.sum();
     }
 
     @Override
@@ -210,16 +205,6 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, LlmUsageMXBean, 
         return getCalls(Consumer.VALIDATION);
     }
 
-    @Override
-    public double getTokenRate1m() {
-        return tokens.getOneMinuteRate();
-    }
-
-    @Override
-    public double getTokenRate5m() {
-        return tokens.getFiveMinuteRate();
-    }
-
     public long getTokens(Consumer consumer) {
         return tokensByConsumer.get(consumer).sum();
     }
@@ -241,7 +226,7 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, LlmUsageMXBean, 
     @Override
     public Map<String, Metric> getMetrics() {
         Map<String, Metric> m = new LinkedHashMap<>();
-        m.put(TOKENS, (Gauge<Long>) tokens::getCount);
+        m.put(TOKENS, (Gauge<Long>) tokens::sum);
         m.put(INPUT_TOKENS, (Gauge<Long>) inputTokens::sum);
         m.put(OUTPUT_TOKENS, (Gauge<Long>) outputTokens::sum);
         m.put(CACHE_READ_TOKENS, (Gauge<Long>) cacheReadTokens::sum);
@@ -254,8 +239,6 @@ public class DefaultLlmUsageMetrics implements LlmUsageMetrics, LlmUsageMXBean, 
         m.put(CALLS_RCA, (Gauge<Long>) () -> getCalls(Consumer.RCA));
         m.put(CALLS_CLUSTERING, (Gauge<Long>) () -> getCalls(Consumer.CLUSTERING));
         m.put(CALLS_VALIDATION, (Gauge<Long>) () -> getCalls(Consumer.VALIDATION));
-        m.put(TOKEN_RATE_1M, (Gauge<Double>) tokens::getOneMinuteRate);
-        m.put(TOKEN_RATE_5M, (Gauge<Double>) tokens::getFiveMinuteRate);
         return Collections.unmodifiableMap(m);
     }
 }

@@ -46,7 +46,7 @@ public class DefaultLlmUsageMetricsTest {
     @Test
     public void exposesAllGaugesWithTheDocumentedNames() {
         Map<String, Metric> m = new DefaultLlmUsageMetrics().getMetrics();
-        assertThat(m.size(), equalTo(15));
+        assertThat(m.size(), equalTo(13));
         assertThat(m.keySet(), hasItems(
                 DefaultLlmUsageMetrics.TOKENS, DefaultLlmUsageMetrics.INPUT_TOKENS,
                 DefaultLlmUsageMetrics.OUTPUT_TOKENS, DefaultLlmUsageMetrics.CACHE_READ_TOKENS,
@@ -54,8 +54,7 @@ public class DefaultLlmUsageMetricsTest {
                 DefaultLlmUsageMetrics.FAILED_CALLS, DefaultLlmUsageMetrics.TOKENS_RCA,
                 DefaultLlmUsageMetrics.TOKENS_CLUSTERING, DefaultLlmUsageMetrics.TOKENS_VALIDATION,
                 DefaultLlmUsageMetrics.CALLS_RCA, DefaultLlmUsageMetrics.CALLS_CLUSTERING,
-                DefaultLlmUsageMetrics.CALLS_VALIDATION,
-                DefaultLlmUsageMetrics.TOKEN_RATE_1M, DefaultLlmUsageMetrics.TOKEN_RATE_5M));
+                DefaultLlmUsageMetrics.CALLS_VALIDATION));
         for (Metric metric : m.values()) {
             assertThat(metric instanceof Gauge, equalTo(true));
         }
@@ -114,7 +113,6 @@ public class DefaultLlmUsageMetricsTest {
             assertThat(server.getAttribute(name, "TokensClustering"), equalTo((Object) 250L));
             assertThat(server.getAttribute(name, "CallsClustering"), equalTo((Object) 1L));
             assertThat(server.getAttribute(name, "FailedCalls"), equalTo((Object) 1L));
-            assertThat(server.getAttribute(name, "TokenRate1m") instanceof Double, equalTo(true));
 
             // A second instance (bundle restart without a clean stop) takes the name over.
             DefaultLlmUsageMetrics restarted = new DefaultLlmUsageMetrics();

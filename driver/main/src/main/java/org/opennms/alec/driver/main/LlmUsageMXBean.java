@@ -62,8 +62,4 @@ public interface LlmUsageMXBean {
     long getCallsClustering();
 
     long getCallsValidation();
-
-    double getTokenRate1m();
-
-    double getTokenRate5m();
 }
