@@ -130,32 +130,36 @@ public class DriverTest {
         Driver driver = new Driver(mock(BundleContext.class), alarmDatasource, alarmFeedbackDatasource,
                 inventoryDatasource, mock(SituationDatasource.class), engineFactory, situationProcessorFactory);
 
-        // Start the first initialization and wait until the engine initialization is in progress
-        CompletableFuture<Void> firstInit = driver.initAsync();
-        assertThat(slowEngine.initStarted.await(10, TimeUnit.SECONDS), is(true));
+        try {
+            // Start the first initialization and wait until the engine initialization is in progress
+            CompletableFuture<Void> firstInit = driver.initAsync();
+            assertThat(slowEngine.initStarted.await(10, TimeUnit.SECONDS), is(true));
 
-        // Re-initialize the driver as the REST service does
-        CompletableFuture<CompletableFuture<Void>> restart = CompletableFuture.supplyAsync(() -> {
+            // Re-initialize the driver as the REST service does
+            CompletableFuture<CompletableFuture<Void>> restart = CompletableFuture.supplyAsync(() -> {
+                driver.destroy();
+                return driver.initAsync();
+            });
+            waitUntil(() -> driver.getState() == DriverState.DESTROYING);
+
+            // Let the first engine initialization complete while destroy() waits for it
+            slowEngine.initCanComplete.countDown();
+            restart.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
+
+            // The first initialization stopped without an error, and only the new engine gets ticks
+            assertThat(firstInit.isCancelled(), is(true));
+            assertThat(driver.getState(), equalTo(DriverState.RUNNING));
+            waitUntil(() -> nextEngine.getTicks().size() >= 2);
+            assertThat(slowEngine.getTicks(), empty());
+            // The replaced engine gets no more callbacks from the datasources
+            verify(alarmDatasource, atLeastOnce()).unregisterHandler(slowEngine);
+            verify(alarmFeedbackDatasource, atLeastOnce()).unregisterHandler(slowEngine);
+            verify(inventoryDatasource, atLeastOnce()).unregisterHandler(slowEngine);
+        } finally {
+            // Release the engine and stop the driver on a test failure also, so no thread stays alive
+            slowEngine.initCanComplete.countDown();
             driver.destroy();
-            return driver.initAsync();
-        });
-        waitUntil(() -> driver.getState() == DriverState.DESTROYING);
-
-        // Let the first engine initialization complete while destroy() waits for it
-        slowEngine.initCanComplete.countDown();
-        restart.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
-
-        // The first initialization stopped without an error, and only the new engine gets ticks
-        assertThat(firstInit.isCancelled(), is(true));
-        assertThat(driver.getState(), equalTo(DriverState.RUNNING));
-        waitUntil(() -> nextEngine.getTicks().size() >= 2);
-        assertThat(slowEngine.getTicks(), empty());
-        // The replaced engine gets no more callbacks from the datasources
-        verify(alarmDatasource, atLeastOnce()).unregisterHandler(slowEngine);
-        verify(alarmFeedbackDatasource, atLeastOnce()).unregisterHandler(slowEngine);
-        verify(inventoryDatasource, atLeastOnce()).unregisterHandler(slowEngine);
-
-        driver.destroy();
+        }
     }
 
     /**

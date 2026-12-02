@@ -234,8 +234,11 @@ public class Driver implements EngineRegistry {
                     }
                 }
                 if (!handlerAccepted) {
-                    // destroy() did not see this handler. Remove it here.
-                    situationDatasource.unregisterHandler(newDeletingHandler);
+                    // destroy() did not see this handler. Remove it here. A deletion callback can already
+                    // wait for the engine initialization, so release the callbacks first.
+                    releaseEngineCallbacks(newEngine);
+                    bestEffortServiceCall("unregister-deleting-handler",
+                            () -> situationDatasource.unregisterHandler(newDeletingHandler));
                     abandonInit(future);
                     return;
                 }
@@ -460,16 +463,24 @@ public class Driver implements EngineRegistry {
      */
     private void removeFailedEngine(Engine failedEngine, boolean engineInitCalled) {
         if (!engineInitCalled) {
-            // An engine can block its callbacks until init() is complete. A blocked callback stops the
-            // datasource and prevents the unregistration. Call init() with no data to release the callbacks.
-            try {
-                failedEngine.init(Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
-                        Collections.emptyList());
-            } catch (Exception e) {
-                LOG.warn("Could not release the callbacks of the failed engine: {}", e.getMessage());
-            }
+            releaseEngineCallbacks(failedEngine);
         }
         unregisterEngineFromDatasources(failedEngine);
+    }
+
+    /**
+     * Release the callbacks of an engine that will not be initialized.
+     * <p>
+     * An engine can block its callbacks until init() is complete. A blocked callback stops the datasource
+     * and prevents the unregistration. init() with no data releases the callbacks.
+     */
+    private static void releaseEngineCallbacks(Engine unusedEngine) {
+        try {
+            unusedEngine.init(Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
+                    Collections.emptyList());
+        } catch (Exception e) {
+            LOG.warn("Could not release the callbacks of the unused engine: {}", e.getMessage());
+        }
     }
 
     private void unregisterEngineFromDatasources(Engine engineToRemove) {
