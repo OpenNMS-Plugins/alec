@@ -39,7 +39,9 @@ import java.util.Objects;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.opennms.alec.datasource.api.Alarm;
@@ -77,7 +79,9 @@ public class Driver implements EngineRegistry {
     private final BundleContext bundleContext;
     private final AtomicReference<ServiceRegistration<?>> graphProviderServiceRegistrationRef = new AtomicReference<>();
     private final SituationProcessor situationProcessor;
-    private final SituationHandler confirmingSituationHandler;
+    // Each initAsync() creates a new instance. Thus a late registration can be removed without an effect on
+    // the handler of a newer lifecycle. Protected by lifecycleLock.
+    private SituationHandler confirmingSituationHandler;
     private SituationHandler deletingSituationHandler;
     /**
      * External SituationHandlers contributed by other bundles via an OSGi
@@ -126,7 +130,6 @@ public class Driver implements EngineRegistry {
         this.engineFactory = Objects.requireNonNull(engineFactory);
         this.situationProcessor =
                 Objects.requireNonNull(situationProcessorFactory).getInstance();
-        confirmingSituationHandler = SituationConfirmer.newInstance(situationProcessor);
         // Held by reference (not copied) so an OSGi reference-list keeps growing/shrinking
         // as services come and go; CompositeSituationHandler snapshots per callback.
         this.externalSituationHandlers = externalSituationHandlers == null
@@ -163,13 +166,12 @@ public class Driver implements EngineRegistry {
             future.completeExceptionally(e);
             return future;
         }
-        // Register the handler that confirms situations that have come round trip back to this driver.
-        // situationDatasource is a blueprint reference proxy. If its service is gone, a direct call blocks for
-        // minutes while this method holds the monitor that destroy() needs. Bound the call to keep shutdown fast.
-        if (!bestEffortServiceCall("register-confirming-handler",
-                () -> situationDatasource.registerHandler(confirmingSituationHandler))) {
+        // Register the handler that confirms situations that have come round trip back to this driver
+        try {
+            registerConfirmingHandler(SituationConfirmer.newInstance(situationProcessor));
+        } catch (IllegalStateException e) {
             newEngine.destroy();
-            future.completeExceptionally(new IllegalStateException("The situation datasource is not available."));
+            future.completeExceptionally(e);
             return future;
         }
         // Register the situation processor responsible for accepting and processing all situations generated via the
@@ -328,6 +330,7 @@ public class Driver implements EngineRegistry {
 
     public synchronized void destroy() {
         final SituationHandler deletingHandler;
+        final SituationHandler confirmingHandler;
         synchronized (lifecycleLock) {
             // An initialization thread that is still in progress must not start ticks after this point.
             generation++;
@@ -340,6 +343,8 @@ public class Driver implements EngineRegistry {
             }
             deletingHandler = deletingSituationHandler;
             deletingSituationHandler = null;
+            confirmingHandler = confirmingSituationHandler;
+            confirmingSituationHandler = null;
         }
         // situationDatasource is a blueprint reference proxy: when the
         // datasource bundle has already stopped (bundle stop order during a
@@ -353,8 +358,10 @@ public class Driver implements EngineRegistry {
             bestEffortServiceCall("unregister-deleting-handler",
                     () -> situationDatasource.unregisterHandler(deletingHandler));
         }
-        bestEffortServiceCall("unregister-confirming-handler",
-                () -> situationDatasource.unregisterHandler(confirmingSituationHandler));
+        if (confirmingHandler != null) {
+            bestEffortServiceCall("unregister-confirming-handler",
+                    () -> situationDatasource.unregisterHandler(confirmingHandler));
+        }
 
         if (initThread != null && initThread.isAlive()) {
             initThread.interrupt();
@@ -383,6 +390,69 @@ public class Driver implements EngineRegistry {
         jmxReporter.stop();
 
         state = DriverState.DESTROYED;
+    }
+
+    /**
+     * Register the confirming handler with a 5-second limit.
+     * <p>
+     * situationDatasource is a blueprint reference proxy. If its service is gone, a direct call blocks for
+     * minutes while initAsync() holds the monitor that destroy() needs.
+     *
+     * @throws IllegalStateException if the registration failed or did not complete in the limit
+     */
+    private void registerConfirmingHandler(SituationHandler handler) {
+        final CompletableFuture<Void> registration = new CompletableFuture<>();
+        synchronized (lifecycleLock) {
+            confirmingSituationHandler = handler;
+        }
+        final Thread t = new Thread(() -> {
+            try {
+                situationDatasource.registerHandler(handler);
+            } catch (Exception e) {
+                registration.completeExceptionally(e);
+                return;
+            }
+            final boolean accepted;
+            synchronized (lifecycleLock) {
+                accepted = confirmingSituationHandler == handler;
+                if (accepted) {
+                    registration.complete(null);
+                }
+            }
+            if (!accepted) {
+                // The registration completed after the limit or after destroy(). Remove the handler.
+                try {
+                    situationDatasource.unregisterHandler(handler);
+                } catch (Exception e) {
+                    LOG.debug("Could not remove the late confirming handler: {}", e.getMessage());
+                }
+            }
+        }, "alec-register-confirming-handler");
+        t.setDaemon(true);
+        t.start();
+
+        Throwable cause;
+        try {
+            registration.get(5, TimeUnit.SECONDS);
+            return;
+        } catch (ExecutionException e) {
+            cause = e.getCause();
+        } catch (TimeoutException e) {
+            cause = e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            cause = e;
+        }
+        synchronized (lifecycleLock) {
+            if (registration.isDone() && !registration.isCompletedExceptionally()) {
+                // The registration completed at the limit
+                return;
+            }
+            // The registration thread removes the handler if the registration completes later
+            confirmingSituationHandler = null;
+        }
+        throw new IllegalStateException("Could not register the confirming handler with the situation datasource.",
+                cause);
     }
 
     /**
@@ -416,10 +486,8 @@ public class Driver implements EngineRegistry {
      * stall the framework's bundle-stop cascade; the daemon threads cannot keep
      * the JVM alive, so shutdown proceeds after the bound. The calls run in
      * parallel and share one 5-second bound.
-     *
-     * @return true if all calls completed within the bound
      */
-    private static boolean bestEffortServiceCall(String description, Runnable... serviceCalls) {
+    private static void bestEffortServiceCall(String description, Runnable... serviceCalls) {
         final List<Thread> threads = new ArrayList<>();
         for (Runnable serviceCall : serviceCalls) {
             Thread t = new Thread(() -> {
@@ -450,7 +518,6 @@ public class Driver implements EngineRegistry {
             LOG.warn("Best-effort service call '{}' did not complete within 5 seconds "
                     + "(backing service likely already unregistered); abandoning it", description);
         }
-        return completed;
     }
 
     DriverState getState() {

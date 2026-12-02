@@ -40,8 +40,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -54,6 +56,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.opennms.alec.datasource.api.Alarm;
 import org.opennms.alec.datasource.api.AlarmDatasource;
@@ -63,6 +66,7 @@ import org.opennms.alec.datasource.api.InventoryDatasource;
 import org.opennms.alec.datasource.api.InventoryObject;
 import org.opennms.alec.datasource.api.Situation;
 import org.opennms.alec.datasource.api.SituationDatasource;
+import org.opennms.alec.datasource.api.SituationHandler;
 import org.opennms.alec.engine.api.Engine;
 import org.opennms.alec.engine.api.EngineFactory;
 import org.opennms.alec.processor.api.SituationProcessor;
@@ -218,6 +222,35 @@ public class DriverTest {
         } finally {
             releaseDatasource.countDown();
         }
+
+        // The registration completes after destroy(). The driver removes the late handler.
+        ArgumentCaptor<SituationHandler> registered = ArgumentCaptor.forClass(SituationHandler.class);
+        verify(situationDatasource).registerHandler(registered.capture());
+        verify(situationDatasource, timeout(10000)).unregisterHandler(registered.getValue());
+    }
+
+    /**
+     * A failed registration of the confirming handler must fail the initialization.
+     */
+    @Test(timeout = 30000)
+    public void failsInitializationWhenConfirmingHandlerRegistrationFails() {
+        SituationDatasource situationDatasource = mock(SituationDatasource.class);
+        doThrow(new IllegalStateException("no service")).when(situationDatasource).registerHandler(any());
+        Engine engine = mock(Engine.class);
+        EngineFactory engineFactory = mock(EngineFactory.class);
+        when(engineFactory.createEngine(any(MetricRegistry.class))).thenReturn(engine);
+        SituationProcessorFactory situationProcessorFactory = mock(SituationProcessorFactory.class);
+        when(situationProcessorFactory.getInstance()).thenReturn(mock(SituationProcessor.class));
+        Driver driver = new Driver(mock(BundleContext.class), mock(AlarmDatasource.class),
+                mock(AlarmFeedbackDatasource.class), mock(InventoryDatasource.class), situationDatasource,
+                engineFactory, situationProcessorFactory);
+
+        CompletableFuture<Void> init = driver.initAsync();
+
+        assertThat(init.isCompletedExceptionally(), is(true));
+        verify(engine).destroy();
+        assertThat(driver.getEngines(), empty());
+        driver.destroy();
     }
 
     private static void waitUntil(BooleanSupplier condition) throws InterruptedException {
