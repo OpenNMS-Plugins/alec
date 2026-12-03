@@ -163,6 +163,8 @@ public class Driver implements EngineRegistry {
         try {
             newEngine = factory.createEngine(metrics);
         } catch (IllegalArgumentException e) {
+            // The blueprint init method discards the future. Record the failure here.
+            LOG.error("Could not create the engine.", e);
             future.completeExceptionally(e);
             return future;
         }
@@ -170,6 +172,7 @@ public class Driver implements EngineRegistry {
         try {
             registerConfirmingHandler(SituationConfirmer.newInstance(situationProcessor));
         } catch (IllegalStateException e) {
+            LOG.error("Initialization failed. Could not register the confirming handler.", e);
             newEngine.destroy();
             future.completeExceptionally(e);
             return future;
@@ -236,9 +239,11 @@ public class Driver implements EngineRegistry {
                 if (!handlerAccepted) {
                     // destroy() did not see this handler. Remove it here. A deletion callback can already
                     // wait for the engine initialization, so release the callbacks first.
-                    releaseEngineCallbacks(newEngine);
-                    bestEffortServiceCall("unregister-deleting-handler",
-                            () -> situationDatasource.unregisterHandler(newDeletingHandler));
+                    cleanUpWithoutInterrupt(() -> {
+                        releaseEngineCallbacks(newEngine);
+                        bestEffortServiceCall("unregister-deleting-handler",
+                                () -> situationDatasource.unregisterHandler(newDeletingHandler));
+                    });
                     abandonInit(future);
                     return;
                 }
@@ -259,8 +264,9 @@ public class Driver implements EngineRegistry {
                 engineInitCalled = true;
                 newEngine.init(alarms, alarmFeedback, situations, inventory);
 
+                // Do not register the graph provider of a replaced engine. The check below removes the engine.
                 ServiceRegistration<?> graphProviderRegistration = null;
-                if (newEngine instanceof GraphProvider) {
+                if (newEngine instanceof GraphProvider && isCurrent(myGeneration)) {
                     LOG.info("Registering graph provider...");
                     final Hashtable<String,Object> props = new Hashtable<>();
                     props.put("name", factory.getName());
@@ -297,7 +303,7 @@ public class Driver implements EngineRegistry {
                         graphProviderRegistration.unregister();
                     }
                     // destroy() can complete before this thread registers the engine. Remove the engine here.
-                    unregisterEngineFromDatasources(newEngine);
+                    cleanUpWithoutInterrupt(() -> unregisterEngineFromDatasources(newEngine));
                     abandonInit(future);
                     return;
                 }
@@ -309,7 +315,8 @@ public class Driver implements EngineRegistry {
                     LOG.error("Initialization failed with exception.", e);
                 }
                 if (engineRegistered) {
-                    removeFailedEngine(newEngine, engineInitCalled);
+                    final boolean initCalled = engineInitCalled;
+                    cleanUpWithoutInterrupt(() -> removeFailedEngine(newEngine, initCalled));
                 }
                 future.completeExceptionally(e);
                 return;
@@ -324,6 +331,29 @@ public class Driver implements EngineRegistry {
         });
         initThread.start();
         return future;
+    }
+
+    private boolean isCurrent(long initGeneration) {
+        synchronized (lifecycleLock) {
+            return generation == initGeneration;
+        }
+    }
+
+    /**
+     * Run a cleanup on the initialization thread with the interrupt flag clear.
+     * <p>
+     * destroy() interrupts the initialization thread. If the flag stays set, the cleanup does not wait for
+     * its service calls. The flag is set again after the cleanup.
+     */
+    private static void cleanUpWithoutInterrupt(Runnable cleanup) {
+        final boolean interrupted = Thread.interrupted();
+        try {
+            cleanup.run();
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     private static void abandonInit(CompletableFuture<Void> future) {

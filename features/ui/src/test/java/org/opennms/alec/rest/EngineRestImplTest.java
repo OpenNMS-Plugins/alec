@@ -227,6 +227,18 @@ public class EngineRestImplTest {
     }
 
     @Test
+    public void testReEvaluateAllOpenAlarmsReturnsErrorWhenInitIsReplaced() {
+        EngineRestImpl underTest = new EngineRestImpl(kvStore, engineRegistry, engineFactories);
+        final CompletableFuture<Void> replaced = new CompletableFuture<>();
+        replaced.cancel(false);
+        when(driver.initAsync()).thenReturn(replaced);
+
+        try (Response result = underTest.reEvaluateAllOpenAlarms()) {
+            assertThat(result.getStatus(), equalTo(Response.Status.INTERNAL_SERVER_ERROR.getStatusCode()));
+        }
+    }
+
+    @Test
     public void testSetDbScanAppliesAlphaBetaEpsilonToFactory() throws JsonProcessingException {
         EngineRestImpl underTest = new EngineRestImpl(kvStore, engineRegistry, engineFactories);
 
