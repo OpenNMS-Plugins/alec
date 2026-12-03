@@ -43,7 +43,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -56,7 +56,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
 import org.junit.Test;
-import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.opennms.alec.datasource.api.Alarm;
 import org.opennms.alec.datasource.api.AlarmDatasource;
@@ -66,7 +65,6 @@ import org.opennms.alec.datasource.api.InventoryDatasource;
 import org.opennms.alec.datasource.api.InventoryObject;
 import org.opennms.alec.datasource.api.Situation;
 import org.opennms.alec.datasource.api.SituationDatasource;
-import org.opennms.alec.datasource.api.SituationHandler;
 import org.opennms.alec.engine.api.Engine;
 import org.opennms.alec.engine.api.EngineFactory;
 import org.opennms.alec.processor.api.SituationProcessor;
@@ -197,14 +195,21 @@ public class DriverTest {
     }
 
     /**
-     * A situation datasource that does not answer must not hold the driver monitor that destroy() needs.
+     * A situation datasource that does not answer must not block initAsync() or destroy().
      */
     @Test(timeout = 30000)
-    public void failsInitializationWhenSituationDatasourceDoesNotAnswer() throws InterruptedException {
+    public void canDestroyWhileSituationDatasourceDoesNotAnswer() throws InterruptedException {
+        CountDownLatch registrationStarted = new CountDownLatch(1);
         CountDownLatch releaseDatasource = new CountDownLatch(1);
         SituationDatasource situationDatasource = mock(SituationDatasource.class);
         doAnswer(invocation -> {
-            releaseDatasource.await();
+            registrationStarted.countDown();
+            try {
+                releaseDatasource.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
             return null;
         }).when(situationDatasource).registerHandler(any());
         Engine engine = mock(Engine.class);
@@ -217,27 +222,27 @@ public class DriverTest {
                 engineFactory, situationProcessorFactory);
 
         try {
+            // The initialization waits for the datasource and does not fail
             CompletableFuture<Void> init = driver.initAsync();
-            assertThat(init.isCompletedExceptionally(), is(true));
-            verify(engine).destroy();
-            assertThat(driver.getEngines(), empty());
-            // destroy() must not wait for the blocked registration
+            assertThat(registrationStarted.await(10, TimeUnit.SECONDS), is(true));
+            assertThat(init.isDone(), is(false));
+
+            // destroy() stops the initialization that waits
             driver.destroy();
+            assertThat(init.isCompletedExceptionally(), is(true));
+            assertThat(driver.getState(), equalTo(DriverState.DESTROYED));
+            verify(engine).destroy();
+            verify(engine, never()).init(anyList(), anyList(), anyList(), anyList());
         } finally {
             releaseDatasource.countDown();
         }
-
-        // The registration completes after destroy(). The driver removes the late handler.
-        ArgumentCaptor<SituationHandler> registered = ArgumentCaptor.forClass(SituationHandler.class);
-        verify(situationDatasource).registerHandler(registered.capture());
-        verify(situationDatasource, timeout(10000)).unregisterHandler(registered.getValue());
     }
 
     /**
      * A failed registration of the confirming handler must fail the initialization.
      */
     @Test(timeout = 30000)
-    public void failsInitializationWhenConfirmingHandlerRegistrationFails() {
+    public void failsInitializationWhenConfirmingHandlerRegistrationFails() throws InterruptedException {
         SituationDatasource situationDatasource = mock(SituationDatasource.class);
         doThrow(new IllegalStateException("no service")).when(situationDatasource).registerHandler(any());
         Engine engine = mock(Engine.class);
@@ -251,10 +256,12 @@ public class DriverTest {
 
         CompletableFuture<Void> init = driver.initAsync();
 
+        waitUntil(init::isDone);
         assertThat(init.isCompletedExceptionally(), is(true));
-        verify(engine).destroy();
         assertThat(driver.getEngines(), empty());
+        verify(engine, never()).init(anyList(), anyList(), anyList(), anyList());
         driver.destroy();
+        verify(engine).destroy();
     }
 
     private static void waitUntil(BooleanSupplier condition) throws InterruptedException {

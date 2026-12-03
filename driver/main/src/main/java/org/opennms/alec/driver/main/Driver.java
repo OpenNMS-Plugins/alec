@@ -39,9 +39,7 @@ import java.util.Objects;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.opennms.alec.datasource.api.Alarm;
@@ -168,15 +166,6 @@ public class Driver implements EngineRegistry {
             future.completeExceptionally(e);
             return future;
         }
-        // Register the handler that confirms situations that have come round trip back to this driver
-        try {
-            registerConfirmingHandler(SituationConfirmer.newInstance(situationProcessor));
-        } catch (IllegalStateException e) {
-            LOG.error("Initialization failed. Could not register the confirming handler.", e);
-            newEngine.destroy();
-            future.completeExceptionally(e);
-            return future;
-        }
         // Register the situation processor responsible for accepting and processing all situations generated via the
         // engine. Wrap the core processor + any external listeners in a composite so multiple bundles can subscribe
         // (the engine itself holds only a single-slot handler reference).
@@ -222,6 +211,26 @@ public class Driver implements EngineRegistry {
                 LOG.info("Waiting for situation datasource...");
                 situationDatasource.waitUntilReady();
                 LOG.info("All datasources are now available");
+
+                // Register the handler that confirms situations that have come round trip back to this driver.
+                // The call blocks while the datasource service is away. Thus it runs on this thread, which
+                // does not hold the monitor that destroy() needs. The engine sends no situations before init().
+                final SituationHandler newConfirmingHandler = SituationConfirmer.newInstance(situationProcessor);
+                situationDatasource.registerHandler(newConfirmingHandler);
+                final boolean confirmingHandlerAccepted;
+                synchronized (lifecycleLock) {
+                    confirmingHandlerAccepted = generation == myGeneration;
+                    if (confirmingHandlerAccepted) {
+                        confirmingSituationHandler = newConfirmingHandler;
+                    }
+                }
+                if (!confirmingHandlerAccepted) {
+                    // destroy() did not see this handler. Remove it here.
+                    cleanUpWithoutInterrupt(() -> bestEffortServiceCall("unregister-confirming-handler",
+                            () -> situationDatasource.unregisterHandler(newConfirmingHandler)));
+                    abandonInit(future);
+                    return;
+                }
 
                 // Register the handler that deletes situations from the engine when we see they have been deleted
                 // Only register this after the situationDatasource is ready, since we may block the callbacks
@@ -423,69 +432,6 @@ public class Driver implements EngineRegistry {
         jmxReporter.stop();
 
         state = DriverState.DESTROYED;
-    }
-
-    /**
-     * Register the confirming handler with a 5-second limit.
-     * <p>
-     * situationDatasource is a blueprint reference proxy. If its service is gone, a direct call blocks for
-     * minutes while initAsync() holds the monitor that destroy() needs.
-     *
-     * @throws IllegalStateException if the registration failed or did not complete in the limit
-     */
-    private void registerConfirmingHandler(SituationHandler handler) {
-        final CompletableFuture<Void> registration = new CompletableFuture<>();
-        synchronized (lifecycleLock) {
-            confirmingSituationHandler = handler;
-        }
-        final Thread t = new Thread(() -> {
-            try {
-                situationDatasource.registerHandler(handler);
-            } catch (Exception e) {
-                registration.completeExceptionally(e);
-                return;
-            }
-            final boolean accepted;
-            synchronized (lifecycleLock) {
-                accepted = confirmingSituationHandler == handler;
-                if (accepted) {
-                    registration.complete(null);
-                }
-            }
-            if (!accepted) {
-                // The registration completed after the limit or after destroy(). Remove the handler.
-                try {
-                    situationDatasource.unregisterHandler(handler);
-                } catch (Exception e) {
-                    LOG.debug("Could not remove the late confirming handler: {}", e.getMessage());
-                }
-            }
-        }, "alec-register-confirming-handler");
-        t.setDaemon(true);
-        t.start();
-
-        Throwable cause;
-        try {
-            registration.get(5, TimeUnit.SECONDS);
-            return;
-        } catch (ExecutionException e) {
-            cause = e.getCause();
-        } catch (TimeoutException e) {
-            cause = e;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            cause = e;
-        }
-        synchronized (lifecycleLock) {
-            if (registration.isDone() && !registration.isCompletedExceptionally()) {
-                // The registration completed at the limit
-                return;
-            }
-            // The registration thread removes the handler if the registration completes later
-            confirmingSituationHandler = null;
-        }
-        throw new IllegalStateException("Could not register the confirming handler with the situation datasource.",
-                cause);
     }
 
     /**
