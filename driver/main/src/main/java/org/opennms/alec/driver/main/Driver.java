@@ -187,12 +187,10 @@ public class Driver implements EngineRegistry {
         newEngine.registerSituationHandler(
                 new CompositeSituationHandler(coreProcessorForwarder, externalSituationHandlers));
 
-        final Timer newTimer = new Timer();
         final long myGeneration;
         synchronized (lifecycleLock) {
             myGeneration = ++generation;
             engine = newEngine;
-            timer = newTimer;
             state = DriverState.WAITING_FOR_DATASOURCES;
         }
         // The get methods on the datasources may block, so we do this on a separate thread
@@ -200,21 +198,10 @@ public class Driver implements EngineRegistry {
             boolean engineRegistered = false;
             boolean engineInitCalled = false;
             try {
-                // Wait for all the data sources to be ready to minimize the time between when we register handlers and
-                // the engine inits
-                LOG.info("Waiting for inventory datasource...");
-                inventoryDatasource.waitUntilReady();
-                LOG.info("Waiting for alarm datasource...");
-                alarmDatasource.waitUntilReady();
-                LOG.info("Waiting for alarm feedback datasource...");
-                alarmFeedbackDatasource.waitUntilReady();
-                LOG.info("Waiting for situation datasource...");
-                situationDatasource.waitUntilReady();
-                LOG.info("All datasources are now available");
-
                 // Register the handler that confirms situations that have come round trip back to this driver.
                 // The call blocks while the datasource service is away. Thus it runs on this thread, which
-                // does not hold the monitor that destroy() needs. The engine sends no situations before init().
+                // does not hold the monitor that destroy() needs. Register it before the waits below. The
+                // situation processor can hold situations from the previous engine that are not confirmed.
                 final SituationHandler newConfirmingHandler = SituationConfirmer.newInstance(situationProcessor);
                 situationDatasource.registerHandler(newConfirmingHandler);
                 final boolean confirmingHandlerAccepted;
@@ -231,6 +218,18 @@ public class Driver implements EngineRegistry {
                     abandonInit(future);
                     return;
                 }
+
+                // Wait for all the data sources to be ready to minimize the time between when we register handlers and
+                // the engine inits
+                LOG.info("Waiting for inventory datasource...");
+                inventoryDatasource.waitUntilReady();
+                LOG.info("Waiting for alarm datasource...");
+                alarmDatasource.waitUntilReady();
+                LOG.info("Waiting for alarm feedback datasource...");
+                alarmFeedbackDatasource.waitUntilReady();
+                LOG.info("Waiting for situation datasource...");
+                situationDatasource.waitUntilReady();
+                LOG.info("All datasources are now available");
 
                 // Register the handler that deletes situations from the engine when we see they have been deleted
                 // Only register this after the situationDatasource is ready, since we may block the callbacks
@@ -293,6 +292,10 @@ public class Driver implements EngineRegistry {
                         // Expose the metrics for this engine via JMX
                         jmxReporter.start();
                         tickResolutionMs = newEngine.getTickResolutionMs();
+                        // Create the timer here. A timer has a non-daemon thread, and a failed
+                        // initialization must not leave that thread.
+                        final Timer newTimer = new Timer();
+                        timer = newTimer;
                         newTimer.scheduleAtFixedRate(new TimerTask() {
                             @Override
                             public void run() {
