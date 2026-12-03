@@ -45,6 +45,13 @@ import org.opennms.alec.datasource.api.SituationHandler;
  */
 public interface Engine extends AlarmHandler, InventoryHandler, AlarmFeedbackHandler {
 
+    /**
+     * Initialize the engine with the current data.
+     * <p>
+     * An engine can block its callbacks until this method is called. This method must release the blocked
+     * callbacks, also when it fails. The driver calls this method with empty lists to release the callbacks
+     * of an engine that it will not use.
+     */
     void init(List<Alarm> alarms, List<AlarmFeedback> alarmFeedback, List<Situation> situations,
               List<InventoryObject> inventory);
 
