@@ -1,6 +1,6 @@
 export default {
 	URL_DOCUMENTATION:
-		'https://docs.opennms.com/alec/3.0.4-SNAPSHOT/reference/engines/introduction.html',
+		'https://docs.opennms.com/alec/latest/reference/engines/introduction.html',
 	ENGINE_DBSCAN: 'dbscan',
 	ENGINE_LLM: 'llm',
 	HELLINGER_OPTION: 'hellinger',

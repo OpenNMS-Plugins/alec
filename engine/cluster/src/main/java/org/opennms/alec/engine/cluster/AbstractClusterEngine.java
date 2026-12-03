@@ -230,22 +230,25 @@ public abstract class AbstractClusterEngine implements Engine, GraphProvider, Sp
     }
 
     @Override
-    public synchronized void deleteSituation(String situationId) throws InterruptedException {
-        // Make sure the engine has init'd before we attempt to delete anything since situations can be provided on init
+    public void deleteSituation(String situationId) throws InterruptedException {
+        // Make sure the engine has init'd before we attempt to delete anything since situations can be provided on init.
+        // Wait outside the engine monitor. init() needs the monitor to complete and release this latch.
         initLock.await();
 
-        LOG.debug("Deleting situation references for situation with id: {}", situationId);
-        situationAlarmBlacklist.remove(situationId);
-        Situation situationBeingRemoved = situationsById.remove(situationId);
+        synchronized (this) {
+            LOG.debug("Deleting situation references for situation with id: {}", situationId);
+            situationAlarmBlacklist.remove(situationId);
+            Situation situationBeingRemoved = situationsById.remove(situationId);
 
-        if (situationBeingRemoved == null) {
-            LOG.warn("Situation with id: {} was not found when attempting to delete.", situationId);
-            return;
+            if (situationBeingRemoved == null) {
+                LOG.warn("Situation with id: {} was not found when attempting to delete.", situationId);
+                return;
+            }
+
+            situationBeingRemoved.getAlarms().stream()
+                    .map(Alarm::getId)
+                    .forEach(alarmIdToSituationMap::remove);
         }
-
-        situationBeingRemoved.getAlarms().stream()
-                .map(Alarm::getId)
-                .forEach(alarmIdToSituationMap::remove);
     }
 
     /**
