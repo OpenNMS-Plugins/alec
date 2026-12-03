@@ -1,8 +1,8 @@
 name: alec
-version: '3.0.5-SNAPSHOT'
+version: '3.0.6-SNAPSHOT'
 title: ALEC
 asciidoc:
   attributes:
-    full-display-version: '3.0.5-SNAPSHOT'
+    full-display-version: '3.0.6-SNAPSHOT'
 nav:
   - modules/ROOT/nav.adoc

@@ -1348,7 +1348,7 @@ const i1 = /* @__PURE__ */ oS(TS), po = i1.create({
     return !1;
   }
 }, Ct = {
-  URL_DOCUMENTATION: "https://docs.opennms.com/alec/3.0.4-SNAPSHOT/reference/engines/introduction.html",
+  URL_DOCUMENTATION: "https://docs.opennms.com/alec/latest/reference/engines/introduction.html",
   ENGINE_DBSCAN: "dbscan",
   ENGINE_LLM: "llm",
   HELLINGER_OPTION: "hellinger",
