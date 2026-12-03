@@ -30,6 +30,7 @@ package org.opennms.alec.rest;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
@@ -305,6 +306,10 @@ public class EngineRestImpl implements EngineRest {
             return ALECRestUtils.somethingWentWrong(e);
         } catch (ExecutionException e) {
             LOG.error("Engine creation failed", e.getCause());
+            return ALECRestUtils.somethingWentWrong(e);
+        } catch (CancellationException e) {
+            // A later destroy or initialization replaced this initialization
+            LOG.warn("Engine creation was replaced by a later destroy or initialization");
             return ALECRestUtils.somethingWentWrong(e);
         }
 
