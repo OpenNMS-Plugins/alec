@@ -10,13 +10,23 @@
     <bean id="llmObjectMapper" class="com.fasterxml.jackson.databind.ObjectMapper"/>
 
     <!--
+        ALEC-308: LLM token usage gauges, published by the driver bundle
+        (best-effort). The short timeout keeps a call from waiting on the proxy
+        (5 minutes by default) while the driver is down.
+    -->
+    <reference id="llmUsageMetrics" interface="org.opennms.alec.engine.api.llm.LlmUsageMetrics"
+               availability="optional" timeout="100"/>
+
+    <!--
         LlmSuggestionService — calls a configured OpenAI-compatible chat
         endpoint (OpenRouter by default) to produce up to 3 probable root
         causes + 3 possible resolutions for a given Situation.
     -->
     <bean id="llmSuggestionService"
           class="org.opennms.alec.llm.LlmSuggestionServiceImpl"
-          destroy-method="shutdown"/>
+          destroy-method="shutdown">
+        <argument ref="llmUsageMetrics"/>
+    </bean>
 
     <service ref="llmSuggestionService"
              interface="org.opennms.alec.llm.LlmSuggestionService"/>

@@ -31,6 +31,8 @@ package org.opennms.alec.llm;
 import java.util.Collections;
 import java.util.List;
 
+import org.opennms.alec.engine.api.llm.TokenUsage;
+
 /**
  * Result of asking LLM for situation diagnostics.
  *
@@ -59,40 +61,5 @@ public final class Suggestions {
 
     public TokenUsage getUsage() {
         return usage;
-    }
-
-    public static final class TokenUsage {
-        private final long inputTokens;
-        private final long outputTokens;
-        private final long cacheReadInputTokens;
-        private final long cacheCreationInputTokens;
-
-        public TokenUsage(long inputTokens, long outputTokens,
-                          long cacheReadInputTokens, long cacheCreationInputTokens) {
-            this.inputTokens = inputTokens;
-            this.outputTokens = outputTokens;
-            this.cacheReadInputTokens = cacheReadInputTokens;
-            this.cacheCreationInputTokens = cacheCreationInputTokens;
-        }
-
-        public static TokenUsage empty() {
-            return new TokenUsage(0L, 0L, 0L, 0L);
-        }
-
-        public long getInputTokens() {
-            return inputTokens;
-        }
-
-        public long getOutputTokens() {
-            return outputTokens;
-        }
-
-        public long getCacheReadInputTokens() {
-            return cacheReadInputTokens;
-        }
-
-        public long getCacheCreationInputTokens() {
-            return cacheCreationInputTokens;
-        }
     }
 }

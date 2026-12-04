@@ -37,6 +37,24 @@
     </bean>
     <service ref="driver" interface="org.opennms.alec.engine.api.EngineRegistry"/>
 
+    <!--
+        LLM token usage (ALEC-308). The driver owns the bean and publishes it
+        as the LlmUsageMetrics sink the LLM features record into. The bean
+        registers itself as the JMX MBean org.opennms.alec:type=LlmUsage, a
+        name that does not change with the correlation engine, for OpenNMS to
+        collect. The MetricSet service only makes it visible to the OpenNMS
+        metrics shell commands.
+    -->
+    <bean id="llmUsageMetrics" class="org.opennms.alec.driver.main.DefaultLlmUsageMetrics"
+          init-method="init" destroy-method="destroy"/>
+    <service ref="llmUsageMetrics" interface="org.opennms.alec.engine.api.llm.LlmUsageMetrics"/>
+    <service ref="llmUsageMetrics" interface="com.codahale.metrics.MetricSet">
+        <service-properties>
+            <entry key="name" value="alec-llm-usage"/>
+            <entry key="description" value="ALEC LLM token usage"/>
+        </service-properties>
+    </service>
+
     <!-- Expose a health check that can be used when we're running in an OpenNMS container -->
     <bean id="healthCheck" class="org.opennms.alec.driver.main.DriverHealthCheck">
         <argument ref="driver"/>

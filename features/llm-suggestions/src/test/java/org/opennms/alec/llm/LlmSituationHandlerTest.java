@@ -212,7 +212,7 @@ public class LlmSituationHandlerTest {
         future.complete(new Suggestions(
                 Arrays.asList("link saturation", "QoS misconfig"),
                 Arrays.asList("check counters", "open vendor ticket"),
-                Suggestions.TokenUsage.empty()));
+                org.opennms.alec.engine.api.llm.TokenUsage.empty()));
 
         SuggestionRecord ready = store.get(stubKey(1L)).orElseThrow();
         assertThat(ready.getStatus(), equalTo(SuggestionRecord.STATUS_READY));
@@ -297,7 +297,7 @@ public class LlmSituationHandlerTest {
         future.complete(new Suggestions(
                 Arrays.asList("cause"),
                 Arrays.asList("res"),
-                new Suggestions.TokenUsage(200L, 50L, 100L, 20L)));
+                new org.opennms.alec.engine.api.llm.TokenUsage(200L, 50L, 100L, 20L)));
 
         UsageReport report = usageStore.aggregate(1);
         assertThat(report.getCalls(), equalTo(1L));

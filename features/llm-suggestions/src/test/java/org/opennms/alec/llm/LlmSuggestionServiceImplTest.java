@@ -263,7 +263,7 @@ public class LlmSuggestionServiceImplTest {
                 + "  \"prompt_tokens_details\":{\"cached_tokens\":1000}"
                 + "}"
                 + "}";
-        Suggestions.TokenUsage u = LlmSuggestionServiceImpl.parseResponse(json, om).getUsage();
+        org.opennms.alec.engine.api.llm.TokenUsage u = LlmSuggestionServiceImpl.parseResponse(json, om).getUsage();
         // A fully-cached 1000-token prompt is 0 uncached input + 1000 cache-read
         // — 1000 real tokens total, not 2000.
         assertThat(u.getInputTokens(), equalTo(0L));
@@ -515,5 +515,58 @@ public class LlmSuggestionServiceImplTest {
         when(s.getAlarms()).thenReturn(alarms);
         assertNotNull(s);
         return s;
+    }
+
+    // --- ALEC-308: token usage gauges ---
+
+    private static okhttp3.OkHttpClient scripted(java.util.Deque<String> bodies, java.util.Deque<Integer> codes) {
+        return new okhttp3.OkHttpClient.Builder().addInterceptor(chain -> new okhttp3.Response.Builder()
+                .request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(codes.isEmpty() ? 200 : codes.pop()).message("OK")
+                .body(okhttp3.ResponseBody.create(okhttp3.MediaType.parse("application/json"), bodies.pop()))
+                .build()).build();
+    }
+
+    @Test
+    public void successfulAnalysisRecordsTokensAndACallUnderRca() throws Exception {
+        RecordingLlmUsageMetrics gauges =
+                new RecordingLlmUsageMetrics();
+        java.util.Deque<String> bodies = new java.util.ArrayDeque<>();
+        bodies.push("{\"choices\":[{\"message\":{\"tool_calls\":[{\"function\":{\"name\":\"report_suggestions\","
+                + "\"arguments\":\"{\\\"rootCauses\\\":[\\\"a\\\"],\\\"resolutions\\\":[]}\"}}]}}],"
+                + "\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":100}}}");
+        LlmSuggestionServiceImpl svc = new LlmSuggestionServiceImpl(scripted(bodies, new java.util.ArrayDeque<>()), om,
+                java.util.concurrent.Executors.newSingleThreadExecutor(), 1, true, gauges);
+        try {
+            Suggestions s = svc.requestSuggestions(stubSituation(), "sk-x", BASE_URL, MODEL, PROMPT).get();
+            assertThat(s.getRootCauses().size(), equalTo(1));
+            assertThat(gauges.getTotalTokens(), equalTo(320L));
+            assertThat(gauges.getTokens(org.opennms.alec.engine.api.llm.LlmUsageMetrics.Consumer.RCA), equalTo(320L));
+            assertThat(gauges.getCalls(), equalTo(1L));
+            assertThat(gauges.getFailedCalls(), equalTo(0L));
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    public void failedAnalysisStillCountsTheCallAndAnyBilledTokens() throws Exception {
+        RecordingLlmUsageMetrics gauges =
+                new RecordingLlmUsageMetrics();
+        java.util.Deque<String> bodies = new java.util.ArrayDeque<>();
+        // A 200 with no tool call but a usage block: billed, unusable.
+        bodies.push("{\"choices\":[{\"message\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],"
+                + "\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":2}}");
+        LlmSuggestionServiceImpl svc = new LlmSuggestionServiceImpl(scripted(bodies, new java.util.ArrayDeque<>()), om,
+                java.util.concurrent.Executors.newSingleThreadExecutor(), 1, true, gauges);
+        try {
+            Throwable cause = futureCause(svc.requestSuggestions(stubSituation(), "sk-x", BASE_URL, MODEL, PROMPT));
+            assertThat(cause instanceof LlmApiException, is(true));
+            assertThat(gauges.getCalls(), equalTo(1L));
+            assertThat(gauges.getFailedCalls(), equalTo(1L));
+            assertThat(gauges.getTotalTokens(), equalTo(42L));
+        } finally {
+            svc.shutdown();
+        }
     }
 }

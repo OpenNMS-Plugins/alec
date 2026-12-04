@@ -31,6 +31,7 @@ package org.opennms.alec.llm;
 import java.util.Objects;
 import java.util.Optional;
 
+import org.opennms.alec.engine.api.llm.TokenUsage;
 import org.opennms.alec.datasource.api.Situation;
 import org.opennms.alec.datasource.api.SituationHandler;
 import org.slf4j.Logger;
@@ -235,7 +236,7 @@ public class LlmSituationHandler implements SituationHandler {
                             model,
                             suggestions.getRootCauses(),
                             suggestions.getResolutions());
-                    Suggestions.TokenUsage u = suggestions.getUsage();
+                    TokenUsage u = suggestions.getUsage();
                     usageStore.record(UsageRecord.newBuilder()
                             .ts(completedAt)
                             .situationId(situationId)

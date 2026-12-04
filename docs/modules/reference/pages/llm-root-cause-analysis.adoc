@@ -100,6 +100,28 @@ To reduce or eliminate cost, you can:
 * Choose a less expensive model.
 * Use a xref:reference:llm-root-cause-analysis.adoc#local-llm[locally run LLM].
 
+== Usage metrics over JMX
+
+Every LLM token ALEC spends — by root cause analysis, by the LLM clustering engine and by the configuration page's validation probes — is counted and exposed over JMX as the attributes of one MBean, `org.opennms.alec:type=LlmUsage`.
+The name does not depend on the correlation engine in use.
+
+[cols="1,2"]
+|===
+| Attribute | Meaning
+
+| `Tokens` | Total LLM tokens since ALEC started, all buckets and consumers.
+| `InputTokens`, `OutputTokens`, `CacheReadTokens`, `CacheCreationTokens` | Tokens by bucket, kept disjoint so they sum to `Tokens`.
+| `TokensRca`, `TokensClustering`, `TokensValidation` | Tokens by consumer; they sum to `Tokens`.
+| `Calls`, `FailedCalls` | LLM exchanges and failures, all consumers.
+| `CallsRca`, `CallsClustering`, `CallsValidation` | LLM exchanges by consumer; they sum to `Calls`.
+|===
+
+The totals are running counts held in memory and start again from zero when the ALEC bundles restart.
+Collect them as counters, so that a restart shows as a gap and not as a drop; the collector derives token rates from `Tokens`.
+The durable per-call history that the usage summary and the token budgets use is kept separately in the OpenNMS key-value store.
+
+Charting the MBean on the Resource Graphs needs a JMX data collection entry and graph definitions for it on the OpenNMS side; an OpenNMS version that does not ship them does not collect these metrics.
+
 == Data privacy
 
 When the feature is enabled, ALEC sends the affected situation's alarm data — including node, interface, service, severity, timing, and any embedded SNMP or syslog text — to the configured endpoint.
