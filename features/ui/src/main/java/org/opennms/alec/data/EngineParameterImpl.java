@@ -28,6 +28,9 @@ public class EngineParameterImpl implements EngineParameter {
     // re-cluster, and the operator-editable clustering prompt. Null when unset.
     private final Integer clusterFrequencyMs;
     private final String clusterPrompt;
+    private final Integer requestTimeoutSeconds;
+    private final Integer maxAlarmsPerRequest;
+    private final Integer maxOutputTokens;
 
     private EngineParameterImpl(Builder builder) {
         alpha = builder.alpha;
@@ -38,6 +41,9 @@ public class EngineParameterImpl implements EngineParameter {
         distanceMeasureName = builder.distanceMeasureName;
         clusterFrequencyMs = builder.clusterFrequencyMs;
         clusterPrompt = builder.clusterPrompt;
+        requestTimeoutSeconds = builder.requestTimeoutSeconds;
+        maxAlarmsPerRequest = builder.maxAlarmsPerRequest;
+        maxOutputTokens = builder.maxOutputTokens;
         engineName = builder.engineName;
         remoteUri = builder.remoteUri;
         token = builder.token;
@@ -62,6 +68,9 @@ public class EngineParameterImpl implements EngineParameter {
         builder.remote = copy.isRemote();
         builder.clusterFrequencyMs = copy.getClusterFrequencyMs();
         builder.clusterPrompt = copy.getClusterPrompt();
+        builder.requestTimeoutSeconds = copy.getRequestTimeoutSeconds();
+        builder.maxAlarmsPerRequest = copy.getMaxAlarmsPerRequest();
+        builder.maxOutputTokens = copy.getMaxOutputTokens();
         return builder;
     }
 
@@ -163,6 +172,21 @@ public class EngineParameterImpl implements EngineParameter {
         return clusterPrompt;
     }
 
+    @Override
+    public Integer getRequestTimeoutSeconds() {
+        return requestTimeoutSeconds;
+    }
+
+    @Override
+    public Integer getMaxAlarmsPerRequest() {
+        return maxAlarmsPerRequest;
+    }
+
+    @Override
+    public Integer getMaxOutputTokens() {
+        return maxOutputTokens;
+    }
+
     /**
      * The {@link JsonIgnoreProperties} is intentional: persisted JSON in the
      * KV store may contain fields added by future versions (e.g. ALEC-297's
@@ -184,6 +208,9 @@ public class EngineParameterImpl implements EngineParameter {
         private boolean remote;
         private Integer clusterFrequencyMs;
         private String clusterPrompt;
+        private Integer requestTimeoutSeconds;
+        private Integer maxAlarmsPerRequest;
+        private Integer maxOutputTokens;
 
         private Builder() {
         }
@@ -252,6 +279,21 @@ public class EngineParameterImpl implements EngineParameter {
             return this;
         }
 
+        public Builder requestTimeoutSeconds(Integer val) {
+            requestTimeoutSeconds = val;
+            return this;
+        }
+
+        public Builder maxAlarmsPerRequest(Integer val) {
+            maxAlarmsPerRequest = val;
+            return this;
+        }
+
+        public Builder maxOutputTokens(Integer val) {
+            maxOutputTokens = val;
+            return this;
+        }
+
         public EngineParameterImpl build() {
             return new EngineParameterImpl(this);
         }
@@ -267,6 +309,9 @@ public class EngineParameterImpl implements EngineParameter {
                 .add("hellingerBias=" + hellingerBias)
                 .add("distanceMeasureName='" + distanceMeasureName + "'")
                 .add("engineName='" + engineName + "'")
+                .add("requestTimeoutSeconds=" + requestTimeoutSeconds)
+                .add("maxAlarmsPerRequest=" + maxAlarmsPerRequest)
+                .add("maxOutputTokens=" + maxOutputTokens)
                 .add("remoteUri='" + remoteUri + "'")
                 .add("token='" + token + "'")
                 .add("remote=" + remote)

@@ -104,6 +104,51 @@ const clusterFrequencyOption = ref(
 		(o) => o.value === (userStore.engineInfo?.clusterFrequencyMs ?? 300000)
 	) ?? CLUSTER_FREQUENCY_OPTIONS[1]
 )
+// How long ALEC waits for one clustering answer, and how many alarms go into
+// one request. The ranges mirror the server's (LlmEngineFactory), which
+// rejects anything outside them.
+const CLUSTER_REQUEST_TIMEOUT = { default: 120, min: 10, max: 900 }
+const CLUSTER_MAX_ALARMS = { default: 200, min: 10, max: 1000 }
+// 0 sends no max_tokens, leaving the model's own output limit in charge.
+const CLUSTER_MAX_OUTPUT_TOKENS = { default: 0, min: 256, max: 200000 }
+const clusterRequestTimeoutSeconds = ref<number | string>(
+	userStore.engineInfo?.requestTimeoutSeconds ?? CLUSTER_REQUEST_TIMEOUT.default
+)
+const clusterMaxAlarmsPerRequest = ref<number | string>(
+	userStore.engineInfo?.maxAlarmsPerRequest ?? CLUSTER_MAX_ALARMS.default
+)
+const clusterMaxOutputTokens = ref<number | string>(
+	userStore.engineInfo?.maxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
+)
+const wholeNumberRangeError = (
+	value: number | string,
+	range: { min: number; max: number }
+) => {
+	const n = Number(value)
+	const valid =
+		String(value).trim() !== '' &&
+		Number.isInteger(n) &&
+		n >= range.min &&
+		n <= range.max
+	return valid
+		? undefined
+		: `Enter a whole number between ${range.min} and ${range.max}.`
+}
+const clusterRequestTimeoutError = computed(() =>
+	wholeNumberRangeError(clusterRequestTimeoutSeconds.value, CLUSTER_REQUEST_TIMEOUT)
+)
+const clusterMaxAlarmsError = computed(() =>
+	wholeNumberRangeError(clusterMaxAlarmsPerRequest.value, CLUSTER_MAX_ALARMS)
+)
+const clusterMaxOutputTokensError = computed(() => {
+	const value = clusterMaxOutputTokens.value
+	if (String(value).trim() !== '' && Number(value) === 0) {
+		return undefined
+	}
+	return wholeNumberRangeError(value, CLUSTER_MAX_OUTPUT_TOKENS)
+		? `Enter 0 for no limit, or a whole number between ${CLUSTER_MAX_OUTPUT_TOKENS.min} and ${CLUSTER_MAX_OUTPUT_TOKENS.max}.`
+		: undefined
+})
 // Default clustering prompt. The operator can edit it (mirrors the RCA system
 // prompt). Keep in sync with the engine's built-in default (ALEC-301 phase 3b).
 // The default clustering prompt is served by the server (llmConfig
@@ -562,6 +607,9 @@ type TEngineOverrides = {
 	hellingerBias?: number
 	clusterFrequencyMs?: number
 	clusterPrompt?: string
+	requestTimeoutSeconds?: number
+	maxAlarmsPerRequest?: number
+	maxOutputTokens?: number
 }
 
 // Saves the engine settings; on a rejection notifies the user and returns false.
@@ -593,6 +641,18 @@ const saveConfiguration = async () => {
 	// server enforces the same rules; this just fails fast with a pointer.
 	if (llmSetupSaveBlockedReason.value) {
 		notify(llmSetupSaveBlockedReason.value, true)
+		return
+	}
+	if (
+		isLlmEngine.value &&
+		(clusterRequestTimeoutError.value ||
+			clusterMaxAlarmsError.value ||
+			clusterMaxOutputTokensError.value)
+	) {
+		notify(
+			'Fix the highlighted LLM-based clustering settings before saving.',
+			true
+		)
 		return
 	}
 	// Saving with the integration enabled means ALEC will start sending alarm
@@ -634,6 +694,9 @@ const saveConfiguration = async () => {
 			clusterFrequencyOption.value?.value ?? 300000
 		)
 		overrides.clusterPrompt = clusterPrompt.value
+		overrides.requestTimeoutSeconds = Number(clusterRequestTimeoutSeconds.value)
+		overrides.maxAlarmsPerRequest = Number(clusterMaxAlarmsPerRequest.value)
+		overrides.maxOutputTokens = Number(clusterMaxOutputTokens.value)
 	}
 	// Moving to a non-LLM engine saves the engine FIRST: while the stored
 	// engine is "llm" the server refuses an LLM configuration that is cleared
@@ -701,6 +764,9 @@ const saveConfiguration = async () => {
 
 	if (engineFirst || (await saveEngine(overrides, llmConfigLoaded.value))) {
 		notify('The settings were saved!', false)
+		// The saved limits restart the engine; refresh its status banner now
+		// rather than at the next poll.
+		userStore.getClusterStatus()
 	}
 }
 
@@ -896,6 +962,82 @@ const handleReEvaluate = async () => {
 						Each cycle sends the current alarms + topology to the LLM. More
 						frequent means fresher situations but more token usage (counts
 						against your LLM Setup budget).
+					</div>
+				</div>
+				<div class="llm-field-block" data-test="llm-cluster-request-limits">
+					<span class="llm-field-label">Request limits</span>
+					<div class="llm-prompt-help">
+						The request timeout covers the whole answer: the model has to read
+						the alarms and finish its reply within it. If the log reports
+						clustering timeouts, raise the timeout or send fewer alarms per
+						request. When more alarms are active than the maximum, only the
+						most recent ones are clustered. Maximum output tokens caps the
+						length of the model's answer; an answer cut off at the cap is
+						discarded, so leave it at 0 (no limit) unless your provider
+						requires one.
+					</div>
+					<div class="variables">
+						<FeatherInput
+							v-model="clusterRequestTimeoutSeconds"
+							type="number"
+							label="Timeout (seconds)"
+							:min="CLUSTER_REQUEST_TIMEOUT.min"
+							:max="CLUSTER_REQUEST_TIMEOUT.max"
+							:error="clusterRequestTimeoutError"
+							data-test="llm-cluster-request-timeout"
+						/>
+						<FeatherInput
+							v-model="clusterMaxAlarmsPerRequest"
+							type="number"
+							label="Maximum alarms"
+							:min="CLUSTER_MAX_ALARMS.min"
+							:max="CLUSTER_MAX_ALARMS.max"
+							:error="clusterMaxAlarmsError"
+							data-test="llm-cluster-max-alarms"
+						/>
+						<FeatherInput
+							v-model="clusterMaxOutputTokens"
+							type="number"
+							label="Maximum output tokens"
+							:min="0"
+							:max="CLUSTER_MAX_OUTPUT_TOKENS.max"
+							:error="clusterMaxOutputTokensError"
+							data-test="llm-cluster-max-output-tokens"
+						/>
+					</div>
+					<div class="llm-prompt-help" data-test="llm-cluster-request-limits-range">
+						Timeout: {{ CLUSTER_REQUEST_TIMEOUT.min }} to
+						{{ CLUSTER_REQUEST_TIMEOUT.max }} seconds (default
+						{{ CLUSTER_REQUEST_TIMEOUT.default }}). Maximum alarms:
+						{{ CLUSTER_MAX_ALARMS.min }} to {{ CLUSTER_MAX_ALARMS.max }} (default
+						{{ CLUSTER_MAX_ALARMS.default }}). Maximum output tokens: 0 for no
+						limit (default), or {{ CLUSTER_MAX_OUTPUT_TOKENS.min }} to
+						{{ CLUSTER_MAX_OUTPUT_TOKENS.max }}.
+					</div>
+					<div
+						v-if="clusterRequestTimeoutError"
+						class="llm-prompt-help"
+						role="alert"
+						data-test="llm-cluster-request-timeout-error"
+					>
+						<strong>Timeout (seconds):</strong> {{ clusterRequestTimeoutError }}
+					</div>
+					<div
+						v-if="clusterMaxAlarmsError"
+						class="llm-prompt-help"
+						role="alert"
+						data-test="llm-cluster-max-alarms-error"
+					>
+						<strong>Maximum alarms:</strong> {{ clusterMaxAlarmsError }}
+					</div>
+					<div
+						v-if="clusterMaxOutputTokensError"
+						class="llm-prompt-help"
+						role="alert"
+						data-test="llm-cluster-max-output-tokens-error"
+					>
+						<strong>Maximum output tokens:</strong>
+						{{ clusterMaxOutputTokensError }}
 					</div>
 				</div>
 				<div class="llm-prompt-block" data-test="llm-cluster-prompt-block">

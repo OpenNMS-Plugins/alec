@@ -6,7 +6,8 @@ import {
 	getLLMConfig,
 	saveLLMConfig,
 	getLLMUsage,
-	getLLMBudget
+	getLLMBudget,
+	getClusterStatus
 } from '@/services/AlecService'
 import CONST from '@/helpers/constants'
 
@@ -15,7 +16,8 @@ import {
 	TLLMConfigRequest,
 	TLLMConfigStatus,
 	TLLMUsage,
-	TLLMBudget
+	TLLMBudget,
+	TClusterStatus
 } from '@/types/TUser'
 
 type TState = {
@@ -25,6 +27,7 @@ type TState = {
 	llmConfig: TLLMConfigStatus | null
 	llmUsage: TLLMUsage | null
 	llmBudget: TLLMBudget | null
+	clusterStatus: TClusterStatus | null
 }
 
 const engineDefaultValues = {
@@ -42,7 +45,8 @@ export const useUserStore = defineStore('userStore', {
 		engineInfo: null,
 		llmConfig: null,
 		llmUsage: null,
-		llmBudget: null
+		llmBudget: null,
+		clusterStatus: null
 	}),
 	actions: {
 		async getUserRole() {
@@ -72,6 +76,9 @@ export const useUserStore = defineStore('userStore', {
 					| 'hellingerBias'
 					| 'clusterFrequencyMs'
 					| 'clusterPrompt'
+					| 'requestTimeoutSeconds'
+					| 'maxAlarmsPerRequest'
+					| 'maxOutputTokens'
 				>
 			>
 		) {
@@ -113,6 +120,15 @@ export const useUserStore = defineStore('userStore', {
 			const result = await getLLMUsage(days)
 			if (result) {
 				this.llmUsage = result
+			}
+			return result
+		},
+		async getClusterStatus() {
+			const result = await getClusterStatus()
+			// A failed call keeps the last known status; a 204 (another engine
+			// is active) clears it.
+			if (result !== false) {
+				this.clusterStatus = result
 			}
 			return result
 		},

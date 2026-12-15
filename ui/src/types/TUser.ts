@@ -17,6 +17,12 @@ export type TEngine = {
 	// operator-editable clustering prompt.
 	clusterFrequencyMs?: number | null
 	clusterPrompt?: string | null
+	// LLM-based clustering engine: seconds to wait for one clustering answer,
+	// the most alarms sent in one request, and the output token limit sent
+	// with it (0 = none).
+	requestTimeoutSeconds?: number | null
+	maxAlarmsPerRequest?: number | null
+	maxOutputTokens?: number | null
 }
 
 // Server-returned shape of the LLM integration config (GET /alec/llm/configuration).
@@ -87,6 +93,17 @@ export type TLLMValidationResult = {
 
 // GET /alec/llm/budget — shared token-budget status. `blocked` means the daily
 // or monthly cap is reached and ALEC has paused LLM requests; `reason` explains.
+export type TClusterStatus = {
+	requestInFlight: boolean
+	lastOutcome: 'NONE' | 'SUCCESS' | 'TIMEOUT' | 'TRUNCATED' | 'HTTP_ERROR' | 'ERROR'
+	lastRequestDurationMs: number
+	consecutiveFailures: number
+	activeAlarms: number
+	alarmsInLastRequest: number
+	alarmsOmitted: number
+	warnings: string[]
+}
+
 export type TLLMBudget = {
 	dailyLimit: number
 	dailyUsed: number

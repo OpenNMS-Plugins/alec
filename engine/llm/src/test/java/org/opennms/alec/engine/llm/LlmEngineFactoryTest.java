@@ -67,6 +67,40 @@ public class LlmEngineFactoryTest {
     }
 
     @Test
+    public void requestTimeoutAndAlarmCapHaveDefaults() {
+        assertThat(factory.getRequestTimeoutSeconds(), equalTo(120));
+        assertThat(factory.getMaxAlarmsPerRequest(), equalTo(200));
+    }
+
+    @Test
+    public void requestTimeoutAndAlarmCapReachTheEngine() {
+        factory.setRequestTimeoutSeconds(300);
+        factory.setMaxAlarmsPerRequest(50);
+        LlmClusterEngine engine = factory.createEngine(new MetricRegistry());
+        assertThat(engine.getRequestTimeoutSeconds(), equalTo(300));
+        assertThat(engine.getMaxAlarmsPerRequest(), equalTo(50));
+    }
+
+    @Test
+    public void outOfRangeRequestTimeoutAndAlarmCapAreClamped() {
+        factory.setRequestTimeoutSeconds(1);
+        factory.setMaxOutputTokens(-5);
+        assertThat(factory.getMaxOutputTokens(), equalTo(LlmEngineFactory.NO_MAX_OUTPUT_TOKENS));
+        factory.setMaxOutputTokens(10);
+        assertThat(factory.getMaxOutputTokens(), equalTo(LlmEngineFactory.MIN_MAX_OUTPUT_TOKENS));
+        assertThat(LlmEngineFactory.isValidMaxOutputTokens(0), equalTo(true));
+        assertThat(LlmEngineFactory.isValidMaxOutputTokens(8192), equalTo(true));
+        assertThat(LlmEngineFactory.isValidMaxOutputTokens(100), equalTo(false));
+        factory.setMaxAlarmsPerRequest(0);
+        assertThat(factory.getRequestTimeoutSeconds(), equalTo(LlmEngineFactory.MIN_REQUEST_TIMEOUT_SECONDS));
+        assertThat(factory.getMaxAlarmsPerRequest(), equalTo(LlmEngineFactory.MIN_MAX_ALARMS_PER_REQUEST));
+        factory.setRequestTimeoutSeconds(100_000);
+        factory.setMaxAlarmsPerRequest(100_000);
+        assertThat(factory.getRequestTimeoutSeconds(), equalTo(LlmEngineFactory.MAX_REQUEST_TIMEOUT_SECONDS));
+        assertThat(factory.getMaxAlarmsPerRequest(), equalTo(LlmEngineFactory.MAX_MAX_ALARMS_PER_REQUEST));
+    }
+
+    @Test
     public void createEngineReturnsLlmClusterEngine() {
         assertNotNull(factory.createEngine(new MetricRegistry()));
         assertThat(factory.createEngine(new MetricRegistry()), instanceOf(LlmClusterEngine.class));
@@ -108,7 +142,7 @@ public class LlmEngineFactoryTest {
     @Test
     public void getNameConfContainsFrequency() {
         factory.setClusterFrequencyMs(120_000L);
-        assertThat(factory.getNameConf(), equalTo("llm[freq=120000ms]"));
+        assertThat(factory.getNameConf(), equalTo("llm[freq=120000ms, timeout=120s, maxAlarms=200, maxOutputTokens=none]"));
     }
 
     @Test

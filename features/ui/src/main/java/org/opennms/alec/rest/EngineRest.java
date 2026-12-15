@@ -51,6 +51,16 @@ public interface EngineRest {
     @Path("/configuration")
     Response getEngineConfiguration();
 
+    /**
+     * Request status of the LLM clustering engine: whether a request is running,
+     * how the last one ended, and warnings when clustering is not keeping up.
+     *
+     * @return 200 with the status, or 204 when the LLM engine is not the active engine
+     */
+    @GET
+    @Path("/status")
+    Response getEngineStatus();
+
     @POST
     @Path("/reevaluate")
     Response reEvaluateAllOpenAlarms();

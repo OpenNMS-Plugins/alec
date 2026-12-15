@@ -36,6 +36,34 @@ Set the endpoint, model, and API key on the *LLM Setup* tab and click *Validate 
 Clustering frequency:: How often ALEC asks the LLM to re-cluster the active alarms — every minute, 5 minutes (default), 15 minutes, 30 minutes, or hour.
 More frequent clustering reflects changes faster but sends more requests (and, for a hosted provider, costs more).
 
+Request limits: Timeout (seconds):: How long, in seconds, ALEC waits for the LLM to answer one clustering request (10 to 900, default 120).
+The answer is not streamed, so the timeout covers the whole request: the model must read the alarms and finish its reply within it.
+A locally run model can need well over a minute for a large request.
+
+Request limits: Maximum alarms:: The most alarms sent in one clustering request (10 to 1000, default 200).
+When more alarms are active, only the most recent ones are clustered.
+A lower value makes each request smaller and faster.
+
+Request limits: Maximum output tokens:: The limit on the length of the model's answer, sent as `max_tokens` (0 for no limit, or 256 to 200000; default 0).
+With 0, no `max_tokens` is sent and the model's own output limit applies.
+An answer cut off at the limit is incomplete and is discarded, so set a limit only when your provider requires one or to bound cost.
+
+TIP: If `karaf.log` reports `LLM clustering request with N alarms timed out after N seconds`, no grouping was applied for that cycle.
+Raise the timeout or lower the maximum alarms.
+
+ALEC sends one clustering request at a time.
+While a request is running, no new one is started, so a slow model lowers how often alarms are re-clustered rather than queueing requests.
+
+The ALEC pages show a warning banner, and `karaf.log` a `WARN` line, when clustering is not keeping up:
+
+* the last request timed out or failed (with the number of failures in a row);
+* the last answer was cut off at the output token limit;
+* the last request used at least 80% of the timeout;
+* the last request took longer than the re-cluster interval;
+* active alarms were left out of the last request because of the maximum alarms limit.
+
+The same information is available from `GET /opennms/rest/alec/engine/status`.
+
 Clustering prompt:: The instructions sent to the model each time it clusters.
 Customize it to add site-specific context (topology conventions, what should or should not be grouped).
 A *Reset to default* control restores the built-in prompt; the alarm and topology data are appended automatically — do not paste alarm data into this field.

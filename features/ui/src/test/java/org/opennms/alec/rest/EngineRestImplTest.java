@@ -261,6 +261,85 @@ public class EngineRestImplTest {
     }
 
     @Test
+    public void testSetLlmEngineStoresDefaultTimeoutAndAlarmCapWhenAbsent() throws JsonProcessingException {
+        EngineRestImpl underTest = new EngineRestImpl(kvStore, engineRegistry, engineFactories);
+        ArgumentCaptor<String> argumentCaptor = ArgumentCaptor.forClass(String.class);
+        stubValidatedLlmConfig();
+        when(kvStore.putAsync(anyString(), anyString(), anyString())).thenReturn(future);
+        when(future.join()).thenReturn(1L);
+
+        try (Response result = underTest.setEngineConfiguration(
+                EngineParameterImpl.newBuilder().engineName("llm").build())) {
+            assertThat(result.getStatus(), equalTo(Response.Status.OK.getStatusCode()));
+        }
+        verify(kvStore, times(1)).putAsync(eq(KeyEnum.ENGINE.toString()), argumentCaptor.capture(), eq(ALECRestUtils.ALEC_CONFIG));
+        JsonNode stored = objectMapper.readTree(argumentCaptor.getValue());
+        assertThat(stored.get("requestTimeoutSeconds").asInt(),
+                equalTo(LlmEngineFactory.DEFAULT_REQUEST_TIMEOUT_SECONDS));
+        assertThat(stored.get("maxAlarmsPerRequest").asInt(),
+                equalTo(LlmEngineFactory.DEFAULT_MAX_ALARMS_PER_REQUEST));
+        assertThat(stored.get("maxOutputTokens").asInt(), equalTo(LlmEngineFactory.NO_MAX_OUTPUT_TOKENS));
+    }
+
+    @Test
+    public void testSetLlmEngineStoresTimeoutAndAlarmCap() throws JsonProcessingException {
+        EngineRestImpl underTest = new EngineRestImpl(kvStore, engineRegistry, engineFactories);
+        ArgumentCaptor<String> argumentCaptor = ArgumentCaptor.forClass(String.class);
+        stubValidatedLlmConfig();
+        when(kvStore.putAsync(anyString(), anyString(), anyString())).thenReturn(future);
+        when(future.join()).thenReturn(1L);
+
+        try (Response result = underTest.setEngineConfiguration(EngineParameterImpl.newBuilder()
+                .engineName("llm").requestTimeoutSeconds(300).maxAlarmsPerRequest(50).maxOutputTokens(8192)
+                .build())) {
+            assertThat(result.getStatus(), equalTo(Response.Status.OK.getStatusCode()));
+        }
+        verify(kvStore, times(1)).putAsync(eq(KeyEnum.ENGINE.toString()), argumentCaptor.capture(), eq(ALECRestUtils.ALEC_CONFIG));
+        JsonNode stored = objectMapper.readTree(argumentCaptor.getValue());
+        assertThat(stored.get("requestTimeoutSeconds").asInt(), equalTo(300));
+        assertThat(stored.get("maxAlarmsPerRequest").asInt(), equalTo(50));
+        assertThat(stored.get("maxOutputTokens").asInt(), equalTo(8192));
+    }
+
+    @Test
+    public void testSetLlmEngineRejectsOutOfRangeTimeoutAndAlarmCap() throws JsonProcessingException {
+        EngineRestImpl underTest = new EngineRestImpl(kvStore, engineRegistry, engineFactories);
+        stubValidatedLlmConfig();
+
+        try (Response result = underTest.setEngineConfiguration(EngineParameterImpl.newBuilder()
+                .engineName("llm").requestTimeoutSeconds(5).maxAlarmsPerRequest(5000).maxOutputTokens(100)
+                .build())) {
+            assertThat(result.getStatus(), equalTo(Response.Status.BAD_REQUEST.getStatusCode()));
+            String entity = (String) result.getEntity();
+            assertThat(entity.contains("requestTimeoutSeconds must be between 10 and 900"), equalTo(true));
+            assertThat(entity.contains("maxAlarmsPerRequest must be between 10 and 1000"), equalTo(true));
+            assertThat(entity.contains("maxOutputTokens must be 0 (no limit) or between 256 and 200000"),
+                    equalTo(true));
+        }
+        verify(kvStore, times(0)).putAsync(eq(KeyEnum.ENGINE.toString()), anyString(), eq(ALECRestUtils.ALEC_CONFIG));
+    }
+
+    @Test
+    public void testStartupReplayFallsBackToDefaultsForOutOfRangeTimeoutAndAlarmCap() throws JsonProcessingException {
+        when(kvStore.get(KeyEnum.ENGINE.toString(), ALECRestUtils.ALEC_CONFIG)).thenReturn(Optional.of(
+                "{\"engineName\":\"llm\",\"clusterFrequencyMs\":60000,"
+                        + "\"requestTimeoutSeconds\":0,\"maxAlarmsPerRequest\":-1,\"maxOutputTokens\":-7}"));
+        ArgumentCaptor<String> argumentCaptor = ArgumentCaptor.forClass(String.class);
+        when(kvStore.putAsync(anyString(), anyString(), anyString())).thenReturn(future);
+        when(future.join()).thenReturn(1L);
+
+        new EngineRestImpl(kvStore, engineRegistry, engineFactories);
+
+        verify(kvStore, times(1)).putAsync(eq(KeyEnum.ENGINE.toString()), argumentCaptor.capture(), eq(ALECRestUtils.ALEC_CONFIG));
+        JsonNode stored = objectMapper.readTree(argumentCaptor.getValue());
+        assertThat(stored.get("requestTimeoutSeconds").asInt(),
+                equalTo(LlmEngineFactory.DEFAULT_REQUEST_TIMEOUT_SECONDS));
+        assertThat(stored.get("maxAlarmsPerRequest").asInt(),
+                equalTo(LlmEngineFactory.DEFAULT_MAX_ALARMS_PER_REQUEST));
+        assertThat(stored.get("maxOutputTokens").asInt(), equalTo(LlmEngineFactory.NO_MAX_OUTPUT_TOKENS));
+    }
+
+    @Test
     public void testSetEngineAlphaNullConfiguration() throws JsonProcessingException {
         EngineRestImpl underTest = new EngineRestImpl(kvStore, engineRegistry, engineFactories);
 
@@ -278,6 +357,39 @@ public class EngineRestImplTest {
         verifyNoMoreInteractions(kvStore, engineServiceReference);
 
         assertThat(argumentCaptor.getValue(), equalTo(getParameterAsString(getParameter().alpha(DBScanEngine.DEFAULT_ALPHA).build())));
+    }
+
+    @Test
+    public void statusIsEmptyUnlessTheLlmEngineIsActive() {
+        EngineRestImpl underTest = new EngineRestImpl(kvStore, engineRegistry, engineFactories);
+        when(driver.getEngineFactory()).thenReturn(engineFactories.get(0));
+        assertThat(underTest.getEngineStatus().getStatus(), equalTo(204));
+
+        // Active, but no engine has been created yet.
+        LlmEngineFactory llmFactory = new LlmEngineFactory(kvStore, objectMapper);
+        when(driver.getEngineFactory()).thenReturn(llmFactory);
+        assertThat(underTest.getEngineStatus().getStatus(), equalTo(204));
+    }
+
+    @Test
+    public void statusReportsTheLlmEnginesRequests() throws Exception {
+        EngineRestImpl underTest = new EngineRestImpl(kvStore, engineRegistry, engineFactories);
+        LlmEngineFactory llmFactory = new LlmEngineFactory(kvStore, objectMapper);
+        org.opennms.alec.engine.api.Engine engine = llmFactory.createEngine(new com.codahale.metrics.MetricRegistry());
+        when(driver.getEngineFactory()).thenReturn(llmFactory);
+
+        Response response = underTest.getEngineStatus();
+        assertThat(response.getStatus(), equalTo(200));
+        com.fasterxml.jackson.databind.JsonNode json = objectMapper.valueToTree(response.getEntity());
+        assertThat(json.path("lastOutcome").asText(), equalTo("NONE"));
+        assertThat(json.path("requestInFlight").asBoolean(), equalTo(false));
+        assertThat(json.path("requestTimeoutSeconds").asInt(), equalTo(120));
+        assertThat(json.path("maxOutputTokens").asInt(), equalTo(0));
+        assertThat(json.path("warnings").isArray(), equalTo(true));
+
+        // A stopped engine has no status to report.
+        engine.destroy();
+        assertThat(underTest.getEngineStatus().getStatus(), equalTo(204));
     }
 
     @Test

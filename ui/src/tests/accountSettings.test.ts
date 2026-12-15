@@ -319,6 +319,77 @@ test('Save sends clustering frequency + prompt for the LLM engine', async () => 
 	expect(typeof args[2].clusterPrompt).toBe('string')
 })
 
+test('Save sends the request timeout and alarm cap for the LLM engine', async () => {
+	const { wrapper, store } = buildWrapper()
+	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
+	wrapper.vm.engineName = CONST.ENGINE_LLM
+	await wrapper.vm.$nextTick()
+	// Defaults are shown until the operator changes them.
+	expect(wrapper.vm.clusterRequestTimeoutSeconds).toBe(120)
+	expect(wrapper.vm.clusterMaxAlarmsPerRequest).toBe(200)
+	// No output token limit by default.
+	expect(wrapper.vm.clusterMaxOutputTokens).toBe(0)
+	expect(wrapper.vm.clusterMaxOutputTokensError).toBeUndefined()
+
+	wrapper.vm.clusterMaxOutputTokens = '8192'
+	wrapper.vm.clusterRequestTimeoutSeconds = '300'
+	wrapper.vm.clusterMaxAlarmsPerRequest = '50'
+	await wrapper.vm.$nextTick()
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+
+	const args = (store.setEngineInfo as any).mock.calls[0]
+	expect(args[2].requestTimeoutSeconds).toBe(300)
+	expect(args[2].maxAlarmsPerRequest).toBe(50)
+	expect(args[2].maxOutputTokens).toBe(8192)
+})
+
+test('Save is blocked while the LLM request timeout or alarm cap is out of range', async () => {
+	const { wrapper, store } = buildWrapper()
+	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
+	wrapper.vm.engineName = CONST.ENGINE_LLM
+	wrapper.vm.clusterRequestTimeoutSeconds = '5'
+	wrapper.vm.clusterMaxAlarmsPerRequest = '5000'
+	await wrapper.vm.$nextTick()
+
+	expect(wrapper.vm.clusterRequestTimeoutError).toContain('between 10 and 900')
+	expect(wrapper.vm.clusterMaxAlarmsError).toContain('between 10 and 1000')
+	expect(wrapper.find('[data-test="llm-cluster-request-timeout-error"]').text()).toContain('between 10 and 900')
+	expect(wrapper.find('[data-test="llm-cluster-max-alarms-error"]').text()).toContain('between 10 and 1000')
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect(store.setEngineInfo).not.toHaveBeenCalled()
+	expect(store.setLLMConfig).not.toHaveBeenCalled()
+	expect(wrapper.vm.isError).toBe(true)
+
+	// The output token limit accepts 0 (none) or a value in range.
+	for (const bad of ['100', '-1', '', '300000', '512.5']) {
+		wrapper.vm.clusterMaxOutputTokens = bad
+		await wrapper.vm.$nextTick()
+		expect(wrapper.vm.clusterMaxOutputTokensError).toContain('Enter 0 for no limit')
+	}
+	expect(wrapper.find('[data-test="llm-cluster-max-output-tokens-error"]').exists()).toBe(true)
+	for (const good of ['0', '256', '200000']) {
+		wrapper.vm.clusterMaxOutputTokens = good
+		await wrapper.vm.$nextTick()
+		expect(wrapper.vm.clusterMaxOutputTokensError).toBeUndefined()
+	}
+
+	// A fractional or empty value is rejected too; an in-range one clears it.
+	wrapper.vm.clusterRequestTimeoutSeconds = '12.5'
+	wrapper.vm.clusterMaxAlarmsPerRequest = ''
+	await wrapper.vm.$nextTick()
+	expect(wrapper.vm.clusterRequestTimeoutError).toBeTruthy()
+	expect(wrapper.vm.clusterMaxAlarmsError).toBeTruthy()
+	wrapper.vm.clusterRequestTimeoutSeconds = '900'
+	wrapper.vm.clusterMaxAlarmsPerRequest = '10'
+	await wrapper.vm.$nextTick()
+	expect(wrapper.vm.clusterRequestTimeoutError).toBeUndefined()
+	expect(wrapper.vm.clusterMaxAlarmsError).toBeUndefined()
+	expect(wrapper.find('[data-test="llm-cluster-request-timeout-error"]').exists()).toBe(false)
+	expect(wrapper.find('[data-test="llm-cluster-max-alarms-error"]').exists()).toBe(false)
+})
+
 test('Hellinger checkbox defaults to checked on a fresh system (no saved config)', () => {
 	const { wrapper, store } = buildWrapper()
 	// Sanity: the wrapper was built with no engineInfo persisted.

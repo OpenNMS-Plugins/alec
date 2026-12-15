@@ -8,7 +8,8 @@ import {
 	TLLMValidationResult,
 	TLLMSuggestion,
 	TLLMUsage,
-	TLLMBudget
+	TLLMBudget,
+	TClusterStatus
 } from '@/types/TUser'
 import { sendAction } from '@/services/AlarmService'
 const base = '/alec'
@@ -18,6 +19,7 @@ const llmValidateEndpoint = '/alec/llm/validate'
 const llmSuggestionsEndpoint = '/alec/llm/suggestions'
 const llmUsageEndpoint = '/alec/llm/usage'
 const llmBudgetEndpoint = '/alec/llm/budget'
+const engineStatusEndpoint = '/alec/engine/status'
 const situationStatusEndpoint = '/alec/situation/statusList'
 const situationEndpoint = '/alec/situation'
 
@@ -152,6 +154,20 @@ export const getLLMUsage = async (
 			return resp.data as TLLMUsage
 		}
 		return false
+	} catch (err) {
+		return false
+	}
+}
+
+// Request status of the LLM clustering engine. null when another engine is
+// active (204), false when the call failed.
+export const getClusterStatus = async (): Promise<TClusterStatus | null | false> => {
+	try {
+		const resp = await rest.get(engineStatusEndpoint)
+		if (resp.status === 200) {
+			return resp.data as TClusterStatus
+		}
+		return resp.status === 204 ? null : false
 	} catch (err) {
 		return false
 	}

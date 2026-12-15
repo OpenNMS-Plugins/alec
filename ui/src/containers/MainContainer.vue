@@ -9,15 +9,33 @@ const userStore = useUserStore()
 const POLL_MS = 5 * 60 * 1000
 let timer: ReturnType<typeof setInterval> | undefined
 
+// LLM clustering reports its own request status (timeouts, failures, alarms
+// left out by the per-request cap); polled more often because it changes with
+// every clustering request.
+const CLUSTER_STATUS_POLL_MS = 60 * 1000
+let clusterTimer: ReturnType<typeof setInterval> | undefined
+const clusterWarnings = computed(() => userStore.clusterStatus?.warnings ?? [])
+// Request limits do not fix an endpoint that is down or rejects the request,
+// so only point at them when a limit is what was hit.
+const clusterLimitsHelp = computed(() => {
+	const status = userStore.clusterStatus
+	const endpointFailure =
+		status?.lastOutcome === 'HTTP_ERROR' || status?.lastOutcome === 'ERROR'
+	return !endpointFailure || (status?.alarmsOmitted ?? 0) > 0
+})
+
 const budgetBlocked = computed(() => userStore.llmBudget?.blocked === true)
 const budgetReason = computed(() => userStore.llmBudget?.reason || '')
 
 onMounted(() => {
 	userStore.getLLMBudget()
 	timer = setInterval(() => userStore.getLLMBudget(), POLL_MS)
+	userStore.getClusterStatus()
+	clusterTimer = setInterval(() => userStore.getClusterStatus(), CLUSTER_STATUS_POLL_MS)
 })
 onUnmounted(() => {
 	if (timer) clearInterval(timer)
+	if (clusterTimer) clearInterval(clusterTimer)
 })
 </script>
 
@@ -34,6 +52,25 @@ onUnmounted(() => {
 		>
 			<strong>LLM requests paused.</strong> {{ budgetReason }} Raise the
 			limit on the LLM Setup tab of the ALEC configuration to resume.
+		</div>
+		<div
+			v-if="clusterWarnings.length"
+			class="llm-budget-banner"
+			data-test="llm-cluster-status-banner"
+			role="alert"
+		>
+			<strong>LLM clustering needs attention.</strong>
+			<span v-for="warning in clusterWarnings" :key="warning">
+				{{ ' ' + warning }}
+			</span>
+			<span v-if="clusterLimitsHelp" data-test="llm-cluster-status-limits-help">
+				Adjust "Request limits" on the Correlation Engine tab of the ALEC
+				configuration.
+			</span>
+			<span v-else data-test="llm-cluster-status-endpoint-help">
+				Check the endpoint, model and API key on the LLM Setup tab of the ALEC
+				configuration.
+			</span>
 		</div>
 		<router-view></router-view>
 	</div>
