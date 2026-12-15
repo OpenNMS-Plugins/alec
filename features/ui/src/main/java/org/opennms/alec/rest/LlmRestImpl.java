@@ -88,6 +88,14 @@ public class LlmRestImpl implements LlmRest {
                             LlmConfigImpl.MAX_RCA_REQUEST_TIMEOUT_SECONDS))
                     .build();
         }
+        Integer validationTimeout = request.getValidationTimeoutSeconds();
+        if (validationTimeout != null && !LlmConfigImpl.isValidValidationTimeoutSeconds(validationTimeout)) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(String.format("validationTimeoutSeconds must be between %d and %d",
+                            LlmConfigImpl.MIN_RCA_REQUEST_TIMEOUT_SECONDS,
+                            LlmConfigImpl.MAX_RCA_REQUEST_TIMEOUT_SECONDS))
+                    .build();
+        }
         Integer rcaMaxOutputTokens = request.getRcaMaxOutputTokens();
         if (rcaMaxOutputTokens != null && !LlmConfigImpl.isValidRcaMaxOutputTokens(rcaMaxOutputTokens)) {
             return Response.status(Response.Status.BAD_REQUEST)
@@ -229,7 +237,11 @@ public class LlmRestImpl implements LlmRest {
                 .rcaMaxOutputTokens(LlmConfigImpl.rcaMaxOutputTokensOrDefault(
                         request.getRcaMaxOutputTokens() != null
                                 ? request.getRcaMaxOutputTokens()
-                                : existing == null ? null : existing.getRcaMaxOutputTokens()));
+                                : existing == null ? null : existing.getRcaMaxOutputTokens()))
+                .validationTimeoutSeconds(LlmConfigImpl.validationTimeoutOrDefault(
+                        request.getValidationTimeoutSeconds() != null
+                                ? request.getValidationTimeoutSeconds()
+                                : existing == null ? null : existing.getValidationTimeoutSeconds()));
 
         if (request.isClearApiKey()) {
             // Clearing the key disables the integration but preserves the user's

@@ -152,6 +152,43 @@ public class LlmSuggestionServiceHttpTest {
         }
     }
 
+    @Test
+    public void completeToolCallAtTheTokenLimitIsStillUsed() throws Exception {
+        answer = ANSWER.replace("\"finish_reason\":\"tool_calls\"", "\"finish_reason\":\"length\"");
+        assertThat(request(120, 4096).getRootCauses(), equalTo(java.util.List.of("link down")));
+    }
+
+    @Test
+    public void nonJsonAnswerIsNotReportedAsANetworkError() throws Exception {
+        answer = "<html>502 Bad Gateway</html>";
+        assertThat(failure(120, 0), equalTo("The LLM's answer was not valid JSON"));
+    }
+
+    @Test
+    public void validationSucceedsAgainstAToolCallingModel() {
+        ValidationResult result = service.validate("key", url(), "model", 30);
+        assertThat(result.getMessage(), result.isOk(), equalTo(true));
+    }
+
+    @Test
+    public void slowValidationFailsAtItsTimeoutAndNamesTheSetting() {
+        hold = true;
+        service.requestDeadlineOverrideMs = 300;
+        ValidationResult result = service.validate("key", url(), "model", 45);
+        assertThat(result.isOk(), equalTo(false));
+        assertThat(result.getMessage(), containsString("did not answer within 45 seconds"));
+        assertThat(result.getMessage(), containsString("LLM Setup"));
+    }
+
+    @Test
+    public void validationOfAnUnreachableEndpointIsNotATimeout() {
+        int port = server.getAddress().getPort();
+        server.stop(0);
+        ValidationResult result = service.validate("key", "http://127.0.0.1:" + port, "model", 30);
+        assertThat(result.isOk(), equalTo(false));
+        assertThat(result.getMessage(), containsString("Could not reach"));
+    }
+
     private Suggestions request(int timeoutSeconds, int maxOutputTokens) throws Exception {
         return service.requestSuggestions(situation(), "key", url(), "model", null,
                 timeoutSeconds, maxOutputTokens).get(10, TimeUnit.SECONDS);

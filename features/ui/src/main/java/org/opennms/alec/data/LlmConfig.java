@@ -45,7 +45,7 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 @JsonDeserialize(builder = LlmConfigImpl.Builder.class)
 @JsonPropertyOrder({"enabled", "autoEvaluate", "baseUrl", "model", "systemPrompt",
         "dailyTokenLimit", "monthlyTokenLimit", "rcaRequestTimeoutSeconds", "rcaMaxOutputTokens",
-        "apiKey", "clearApiKey"})
+        "validationTimeoutSeconds", "apiKey", "clearApiKey"})
 public interface LlmConfig {
     boolean isEnabled();
 
@@ -119,6 +119,11 @@ public interface LlmConfig {
      * null means not provided.
      */
     Integer getRcaMaxOutputTokens();
+
+    /**
+     * Seconds "Validate key" waits for the LLM's answer; null means not provided.
+     */
+    Integer getValidationTimeoutSeconds();
 
     String getApiKey();
 

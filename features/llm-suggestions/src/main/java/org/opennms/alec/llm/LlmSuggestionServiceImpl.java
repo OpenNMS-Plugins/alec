@@ -37,6 +37,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,6 +51,7 @@ import org.opennms.alec.datasource.api.Situation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -235,7 +237,8 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
     }
 
     @Override
-    public ValidationResult validate(String apiKey, String baseUrl, String model) {
+    public ValidationResult validate(String apiKey, String baseUrl, String model, int timeoutSeconds) {
+        final int validationTimeoutSeconds = clampRequestTimeoutSeconds(timeoutSeconds);
         if (apiKey == null || apiKey.isEmpty()) {
             return ValidationResult.fail("API key is required — enter one and try again.");
         }
@@ -277,7 +280,8 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
             return ValidationResult.fail("The API key contains characters that cannot be sent "
                     + "in an HTTP header — check for stray whitespace or line breaks and re-enter it.");
         }
-        try (Response response = httpClient.newCall(request).execute()) {
+        final TimedCall timed = new TimedCall(request, validationTimeoutSeconds);
+        try (Response response = timed.call.execute()) {
             ResponseBody respBody = response.body();
             String text = respBody == null ? "" : respBody.string();
             if (!response.isSuccessful()) {
@@ -315,7 +319,65 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
             return ValidationResult.ok("Success — \"" + model + "\" is reachable at " + baseUrl
                     + ", the API key works, and the model supports the tool calling ALEC needs.");
         } catch (IOException e) {
+            if (timed.timedOut(e)) {
+                return ValidationResult.fail(validationTimeoutMessage(model, validationTimeoutSeconds));
+            }
             return ValidationResult.fail("Could not reach " + url + ": " + e.getMessage());
+        } finally {
+            timed.close();
+        }
+    }
+
+    static String validationTimeoutMessage(String model, int timeoutSeconds) {
+        return "\"" + model + "\" did not answer within " + timeoutSeconds + " seconds. Raise the "
+                + "validation timeout on the LLM Setup tab and validate again, or use a faster model.";
+    }
+
+    /**
+     * A call that is cancelled once {@code timeoutSeconds} have passed in total.
+     * OkHttp's read timeout restarts with every byte received, so on its own it
+     * does not bound a slow, trickling answer.
+     */
+    private final class TimedCall {
+        private final Call call;
+        private final AtomicBoolean deadlineHit = new AtomicBoolean(false);
+        private final long startedAt = System.currentTimeMillis();
+        private final long deadlineMs;
+        private ScheduledFuture<?> deadline;
+
+        TimedCall(Request request, int timeoutSeconds) {
+            deadlineMs = requestDeadlineOverrideMs > 0
+                    ? requestDeadlineOverrideMs : TimeUnit.SECONDS.toMillis(timeoutSeconds);
+            // Same connection pool and dispatcher, with this request's timeout.
+            call = httpClient.newBuilder()
+                    .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                    .build()
+                    .newCall(request);
+            try {
+                deadline = deadlineExecutor.schedule(() -> {
+                    deadlineHit.set(true);
+                    call.cancel();
+                }, deadlineMs, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                // Shutting down: the read timeout still applies.
+                deadline = null;
+            }
+        }
+
+        /**
+         * A connect or write timeout is also a SocketTimeoutException, after
+         * seconds rather than the request timeout, and is not reported as one.
+         */
+        boolean timedOut(IOException e) {
+            long elapsedMs = System.currentTimeMillis() - startedAt;
+            return deadlineHit.get() || (e instanceof SocketTimeoutException
+                    && elapsedMs >= deadlineMs - TIMEOUT_TOLERANCE_MS);
+        }
+
+        void close() {
+            if (deadline != null) {
+                deadline.cancel(false);
+            }
         }
     }
 
@@ -461,20 +523,8 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
             throw new LlmApiException("Endpoint URL or API key is malformed (check for stray "
                     + "whitespace or line breaks in the key, and re-validate the endpoint)");
         }
-        // Same connection pool and dispatcher, with this request's timeout.
-        final long deadlineMs = requestDeadlineOverrideMs > 0
-                ? requestDeadlineOverrideMs : TimeUnit.SECONDS.toMillis(requestTimeoutSeconds);
-        final Call call = httpClient.newBuilder()
-                .readTimeout(requestTimeoutSeconds, TimeUnit.SECONDS)
-                .build()
-                .newCall(request);
-        final AtomicBoolean deadlineHit = new AtomicBoolean(false);
-        final long startedAt = System.currentTimeMillis();
-        final ScheduledFuture<?> deadline = deadlineExecutor.schedule(() -> {
-            deadlineHit.set(true);
-            call.cancel();
-        }, deadlineMs, TimeUnit.MILLISECONDS);
-        try (Response response = call.execute()) {
+        final TimedCall timed = new TimedCall(request, requestTimeoutSeconds);
+        try (Response response = timed.call.execute()) {
             ResponseBody respBody = response.body();
             String text = respBody == null ? "" : respBody.string();
             if (!response.isSuccessful()) {
@@ -484,21 +534,27 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
                         "LLM API returned HTTP " + response.code() + ": "
                                 + providerError(text, objectMapper));
             }
-            if ("length".equals(firstChoiceFinishReason(objectMapper.readTree(text)))) {
-                throw new LlmApiException(truncatedMessage(maxOutputTokens));
+            // An answer that reports the token limit but still carries a
+            // complete tool call is usable; only an unusable one is cut off.
+            final boolean hitTokenLimit = "length".equals(firstChoiceFinishReason(objectMapper.readTree(text)));
+            try {
+                return parseResponse(text, objectMapper);
+            } catch (LlmApiException | IOException e) {
+                if (hitTokenLimit) {
+                    throw new LlmApiException(truncatedMessage(maxOutputTokens));
+                }
+                throw e;
             }
-            return parseResponse(text, objectMapper);
+        } catch (JsonProcessingException e) {
+            // The parser's message can quote the body; keep it out of the reason.
+            throw new LlmApiException("The LLM's answer was not valid JSON");
         } catch (IOException e) {
-            // A connect or write timeout is also a SocketTimeoutException, after
-            // seconds rather than the request timeout.
-            long elapsedMs = System.currentTimeMillis() - startedAt;
-            if (deadlineHit.get() || (e instanceof SocketTimeoutException
-                    && elapsedMs >= deadlineMs - TIMEOUT_TOLERANCE_MS)) {
+            if (timed.timedOut(e)) {
                 throw new LlmApiException(timeoutMessage(requestTimeoutSeconds));
             }
             throw new LlmApiException("Network error calling LLM", e);
         } finally {
-            deadline.cancel(false);
+            timed.close();
         }
     }
 
@@ -772,6 +828,8 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
 
     /** Blueprint-invoked destroy-method. */
     public void shutdown() {
+        // In-flight calls would otherwise run on for up to the request timeout.
+        httpClient.dispatcher().cancelAll();
         deadlineExecutor.shutdownNow();
         if (ownsExecutor) {
             executor.shutdown();

@@ -169,6 +169,24 @@ public class LlmSituationHandlerTest {
     }
 
     @Test
+    public void queuedCallIsNotStaleUntilTwiceTheRequestTimeoutHasPassed() {
+        kv.put(LlmConfigReader.CONFIG_KEY, "{\"enabled\":true,\"autoEvaluate\":true,"
+                + "\"apiKey\":\"sk-ant-key\",\"rcaRequestTimeoutSeconds\":900}", LlmConfigReader.CONFIG_CONTEXT);
+        store.putPending(stubKey(1L), 500L, LlmConfigReader.DEFAULT_MODEL);
+        when(service.requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt()))
+                .thenReturn(new CompletableFuture<>());
+
+        // Queued for one timeout, then running for most of another.
+        mockNow = 500L + 1_800_000L;
+        handler.onSituation(stubSituation(1L));
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        mockNow = 500L + 1_860_001L;
+        handler.onSituation(stubSituation(1L));
+        verify(service).requestSuggestions(any(), any(), any(), any(), any(), eq(900), anyInt());
+    }
+
+    @Test
     public void skipsWhenExistingRecordIsReady() {
         writeConfig(true, "sk-ant-key");
         store.putReady(stubKey(1L), 500L, 600L, LlmConfigReader.DEFAULT_MODEL,

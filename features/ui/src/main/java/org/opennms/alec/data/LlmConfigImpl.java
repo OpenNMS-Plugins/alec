@@ -47,13 +47,6 @@ public class LlmConfigImpl implements LlmConfig {
     public static final String DEFAULT_BASE_URL = "";
     public static final String DEFAULT_MODEL = "";
 
-    /**
-     * Default system prompt. The UI shows this so an operator can edit it or
-     * reset to it. It is a verbatim copy of
-     * {@code LlmSuggestionServiceImpl.DEFAULT_SYSTEM_PROMPT} in the
-     * llm-suggestions bundle (which this bundle cannot depend on). Keep the two
-     * in sync.
-     */
     // Root cause analysis request limits. Mirror the constants in
     // LlmSuggestionServiceImpl (llm-suggestions bundle), which enforces them.
     public static final int DEFAULT_RCA_REQUEST_TIMEOUT_SECONDS = 120;
@@ -72,6 +65,18 @@ public class LlmConfigImpl implements LlmConfig {
         return tokens == 0 || (tokens >= MIN_RCA_MAX_OUTPUT_TOKENS && tokens <= MAX_RCA_MAX_OUTPUT_TOKENS);
     }
 
+    /** How long "Validate key" waits for the LLM's answer; same range as the request timeout. */
+    public static final int DEFAULT_VALIDATION_TIMEOUT_SECONDS = 30;
+
+    public static boolean isValidValidationTimeoutSeconds(int seconds) {
+        return isValidRcaRequestTimeoutSeconds(seconds);
+    }
+
+    public static int validationTimeoutOrDefault(Integer seconds) {
+        return seconds != null && isValidValidationTimeoutSeconds(seconds)
+                ? seconds : DEFAULT_VALIDATION_TIMEOUT_SECONDS;
+    }
+
     public static int rcaRequestTimeoutOrDefault(Integer seconds) {
         return seconds != null && isValidRcaRequestTimeoutSeconds(seconds)
                 ? seconds : DEFAULT_RCA_REQUEST_TIMEOUT_SECONDS;
@@ -81,6 +86,13 @@ public class LlmConfigImpl implements LlmConfig {
         return tokens != null && isValidRcaMaxOutputTokens(tokens) ? tokens : DEFAULT_RCA_MAX_OUTPUT_TOKENS;
     }
 
+    /**
+     * Default system prompt. The UI shows this so an operator can edit it or
+     * reset to it. It is a verbatim copy of
+     * {@code LlmSuggestionServiceImpl.DEFAULT_SYSTEM_PROMPT} in the
+     * llm-suggestions bundle (which this bundle cannot depend on). Keep the two
+     * in sync.
+     */
     public static final String DEFAULT_SYSTEM_PROMPT =
             "You are a senior network reliability engineer and incident responder analyzing "
                     + "correlated alarms for OpenNMS ALEC, a correlation engine that groups related "
@@ -135,6 +147,7 @@ public class LlmConfigImpl implements LlmConfig {
     private final long monthlyTokenLimit;
     private final Integer rcaRequestTimeoutSeconds;
     private final Integer rcaMaxOutputTokens;
+    private final Integer validationTimeoutSeconds;
     private final String apiKey;
     private final boolean clearApiKey;
 
@@ -150,6 +163,7 @@ public class LlmConfigImpl implements LlmConfig {
         this.monthlyTokenLimit = builder.monthlyTokenLimit;
         this.rcaRequestTimeoutSeconds = builder.rcaRequestTimeoutSeconds;
         this.rcaMaxOutputTokens = builder.rcaMaxOutputTokens;
+        this.validationTimeoutSeconds = builder.validationTimeoutSeconds;
         this.apiKey = builder.apiKey;
         this.clearApiKey = builder.clearApiKey;
     }
@@ -171,6 +185,7 @@ public class LlmConfigImpl implements LlmConfig {
         builder.monthlyTokenLimit = copy.getMonthlyTokenLimit();
         builder.rcaRequestTimeoutSeconds = copy.getRcaRequestTimeoutSeconds();
         builder.rcaMaxOutputTokens = copy.getRcaMaxOutputTokens();
+        builder.validationTimeoutSeconds = copy.getValidationTimeoutSeconds();
         builder.apiKey = copy.getApiKey();
         builder.clearApiKey = copy.isClearApiKey();
         return builder;
@@ -232,6 +247,11 @@ public class LlmConfigImpl implements LlmConfig {
     }
 
     @Override
+    public Integer getValidationTimeoutSeconds() {
+        return validationTimeoutSeconds;
+    }
+
+    @Override
     public String getApiKey() {
         return apiKey;
     }
@@ -273,6 +293,7 @@ public class LlmConfigImpl implements LlmConfig {
         // Null until set, so a POST that omits them keeps the stored values.
         private Integer rcaRequestTimeoutSeconds;
         private Integer rcaMaxOutputTokens;
+        private Integer validationTimeoutSeconds;
         private String apiKey;
         private boolean clearApiKey;
 
@@ -334,6 +355,11 @@ public class LlmConfigImpl implements LlmConfig {
 
         public Builder rcaMaxOutputTokens(Integer val) {
             rcaMaxOutputTokens = val;
+            return this;
+        }
+
+        public Builder validationTimeoutSeconds(Integer val) {
+            validationTimeoutSeconds = val;
             return this;
         }
 

@@ -134,6 +134,28 @@ public class LlmRestImplTest {
     }
 
     @Test
+    public void validationTimeoutDefaultsIsKeptAndIsRangeChecked() {
+        LlmConfig fresh = LlmRestImpl.merge(null, LlmConfigImpl.newBuilder().enabled(false).build());
+        assertThat(fresh.getValidationTimeoutSeconds(), equalTo(30));
+
+        LlmConfig existing = LlmConfigImpl.newBuilder().validationTimeoutSeconds(240).build();
+        assertThat(LlmRestImpl.merge(existing, LlmConfigImpl.newBuilder().enabled(false).build())
+                .getValidationTimeoutSeconds(), equalTo(240));
+        assertThat(LlmRestImpl.merge(existing, LlmConfigImpl.newBuilder().validationTimeoutSeconds(60).build())
+                .getValidationTimeoutSeconds(), equalTo(60));
+        assertThat(org.opennms.alec.data.LlmConfigStatus.from(existing).getValidationTimeoutSeconds(), equalTo(240));
+        assertThat(org.opennms.alec.data.LlmConfigStatus.from(null).getValidationTimeoutSeconds(), equalTo(30));
+
+        LlmRestImpl rest = new LlmRestImpl(store(null, null));
+        try (javax.ws.rs.core.Response resp = rest.setConfiguration(
+                LlmConfigImpl.newBuilder().validationTimeoutSeconds(901).build())) {
+            assertThat(resp.getStatus(), is(400));
+            assertThat((String) resp.getEntity(),
+                    equalTo("validationTimeoutSeconds must be between 10 and 900"));
+        }
+    }
+
+    @Test
     public void outOfRangeRcaLimitsAreRejectedAndNothingIsPersisted() {
         org.opennms.integration.api.v1.distributed.KeyValueStore<String> kv = store(null, null);
         LlmRestImpl rest = new LlmRestImpl(kv);
@@ -149,7 +171,7 @@ public class LlmRestImplTest {
             assertThat((String) resp.getEntity(),
                     equalTo("rcaMaxOutputTokens must be 0 (no limit) or between 256 and 200000"));
         }
-        org.mockito.Mockito.verify(kv, org.mockito.Mockito.never()).put(
+        org.mockito.Mockito.verify(kv, org.mockito.Mockito.never()).putAsync(
                 org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.anyString());
     }

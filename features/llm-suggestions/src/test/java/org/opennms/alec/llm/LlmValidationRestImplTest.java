@@ -31,6 +31,7 @@ package org.opennms.alec.llm;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.is;
 import static org.junit.Assert.assertThat;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -70,7 +71,7 @@ public class LlmValidationRestImplTest {
 
     @Test
     public void passedProbeWritesTheValidationRecord() throws Exception {
-        when(service.validate(eq("sk-typed"), eq("https://api.openai.com/v1/"), eq("openai/gpt-4o")))
+        when(service.validate(eq("sk-typed"), eq("https://api.openai.com/v1/"), eq("openai/gpt-4o"), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
         ValidationRequest req = new ValidationRequest();
         req.setApiKey("sk-typed");
@@ -98,7 +99,7 @@ public class LlmValidationRestImplTest {
         failed.completeExceptionally(new IllegalStateException("store down"));
         when(failing.get(anyString(), anyString())).thenReturn(Optional.empty());
         when(failing.putAsync(anyString(), anyString(), anyString())).thenReturn(failed);
-        when(service.validate(eq("sk-typed"), eq("https://api.openai.com/v1"), eq("openai/gpt-4o")))
+        when(service.validate(eq("sk-typed"), eq("https://api.openai.com/v1"), eq("openai/gpt-4o"), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
         rest = new LlmValidationRestImpl(service, configReader,
                 new LlmValidationRecordStore(failing, new ObjectMapper()));
@@ -125,7 +126,7 @@ public class LlmValidationRestImplTest {
 
     @Test
     public void failedProbeLeavesNoValidationRecord() {
-        when(service.validate(eq("sk-bad"), eq("https://api.openai.com/v1"), eq("openai/gpt-4o")))
+        when(service.validate(eq("sk-bad"), eq("https://api.openai.com/v1"), eq("openai/gpt-4o"), anyInt()))
                 .thenReturn(ValidationResult.fail("HTTP 401"));
         ValidationRequest req = new ValidationRequest();
         req.setApiKey("sk-bad");
@@ -143,7 +144,7 @@ public class LlmValidationRestImplTest {
         kv.put(LlmConfigReader.CONFIG_KEY,
                 "{\"enabled\":false,\"apiKey\":\"sk-stored\",\"baseUrl\":\"https://api.openai.com/v1\",\"model\":\"m1\"}",
                 LlmConfigReader.CONFIG_CONTEXT);
-        when(service.validate(eq("sk-stored"), eq("https://api.openai.com/v1"), eq("m2")))
+        when(service.validate(eq("sk-stored"), eq("https://api.openai.com/v1"), eq("m2"), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
         ValidationRequest req = new ValidationRequest();
         req.setModel("m2");
@@ -158,7 +159,7 @@ public class LlmValidationRestImplTest {
 
     @Test
     public void usesRequestValuesWhenAllProvided() {
-        when(service.validate(eq("sk-typed"), eq("https://api.openai.com/v1"), eq("openai/gpt-4o")))
+        when(service.validate(eq("sk-typed"), eq("https://api.openai.com/v1"), eq("openai/gpt-4o"), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
 
         ValidationRequest req = new ValidationRequest();
@@ -170,7 +171,7 @@ public class LlmValidationRestImplTest {
         assertThat(resp.getStatus(), is(200));
         ValidationResult body = (ValidationResult) resp.getEntity();
         assertThat(body.isOk(), is(true));
-        verify(service).validate("sk-typed", "https://api.openai.com/v1", "openai/gpt-4o");
+        verify(service).validate("sk-typed", "https://api.openai.com/v1", "openai/gpt-4o", 30);
     }
 
     @Test
@@ -181,14 +182,14 @@ public class LlmValidationRestImplTest {
                 "{\"enabled\":true,\"apiKey\":\"sk-stored\","
                         + "\"baseUrl\":\"https://api.anthropic.com/v1\",\"model\":\"claude-sonnet-4-6\"}",
                 LlmConfigReader.CONFIG_CONTEXT);
-        when(service.validate(eq("sk-stored"), eq("https://api.anthropic.com/v1"), eq("claude-sonnet-4-6")))
+        when(service.validate(eq("sk-stored"), eq("https://api.anthropic.com/v1"), eq("claude-sonnet-4-6"), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
 
         ValidationRequest req = new ValidationRequest(); // all blank
 
         Response resp = rest.validate(req);
         assertThat(resp.getStatus(), is(200));
-        verify(service).validate("sk-stored", "https://api.anthropic.com/v1", "claude-sonnet-4-6");
+        verify(service).validate("sk-stored", "https://api.anthropic.com/v1", "claude-sonnet-4-6", 30);
     }
 
     @Test
@@ -197,20 +198,59 @@ public class LlmValidationRestImplTest {
                 "{\"enabled\":true,\"apiKey\":\"sk-stored\","
                         + "\"baseUrl\":\"https://api.anthropic.com/v1\",\"model\":\"claude-sonnet-4-6\"}",
                 LlmConfigReader.CONFIG_CONTEXT);
-        when(service.validate(eq("sk-new"), eq("https://api.anthropic.com/v1"), eq("claude-sonnet-4-6")))
+        when(service.validate(eq("sk-new"), eq("https://api.anthropic.com/v1"), eq("claude-sonnet-4-6"), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
 
         ValidationRequest req = new ValidationRequest();
         req.setApiKey("sk-new"); // user typed a replacement key, left endpoint/model blank
 
         rest.validate(req);
-        verify(service).validate("sk-new", "https://api.anthropic.com/v1", "claude-sonnet-4-6");
+        verify(service).validate("sk-new", "https://api.anthropic.com/v1", "claude-sonnet-4-6", 30);
+    }
+
+    @Test
+    public void usesTheTimeoutTheFormSent() {
+        when(service.validate(eq("sk-typed"), eq("https://api.openai.com/v1"), eq("m"), anyInt()))
+                .thenReturn(ValidationResult.ok("good"));
+        ValidationRequest req = new ValidationRequest();
+        req.setApiKey("sk-typed");
+        req.setBaseUrl("https://api.openai.com/v1");
+        req.setModel("m");
+        req.setValidationTimeoutSeconds(240);
+
+        rest.validate(req);
+        verify(service).validate("sk-typed", "https://api.openai.com/v1", "m", 240);
+    }
+
+    @Test
+    public void fallsBackToTheStoredTimeout() throws Exception {
+        kv.put(LlmConfigReader.CONFIG_KEY, "{\"enabled\":false,\"apiKey\":\"sk-stored\","
+                + "\"baseUrl\":\"https://api.openai.com/v1\",\"model\":\"m\","
+                + "\"validationTimeoutSeconds\":90}", LlmConfigReader.CONFIG_CONTEXT);
+        when(service.validate(eq("sk-stored"), eq("https://api.openai.com/v1"), eq("m"), anyInt()))
+                .thenReturn(ValidationResult.ok("good"));
+
+        rest.validate(new ValidationRequest());
+        verify(service).validate("sk-stored", "https://api.openai.com/v1", "m", 90);
+    }
+
+    @Test
+    public void rejectsAnOutOfRangeTimeoutWithoutCallingTheLlm() {
+        ValidationRequest req = new ValidationRequest();
+        req.setApiKey("sk-typed");
+        req.setValidationTimeoutSeconds(5);
+
+        Response resp = rest.validate(req);
+        ValidationResult result = (ValidationResult) resp.getEntity();
+        assertThat(result.isOk(), is(false));
+        assertThat(result.getMessage(), equalTo("The validation timeout must be between 10 and 900 seconds."));
+        verifyZeroInteractions(service);
     }
 
     @Test
     public void defaultsBaseUrlAndModelWhenNothingStoredOrProvided() {
         when(service.validate(eq("sk-typed"), eq(LlmConfigReader.DEFAULT_BASE_URL),
-                eq(LlmConfigReader.DEFAULT_MODEL)))
+                eq(LlmConfigReader.DEFAULT_MODEL), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
 
         ValidationRequest req = new ValidationRequest();
@@ -218,7 +258,7 @@ public class LlmValidationRestImplTest {
 
         rest.validate(req);
         verify(service).validate("sk-typed", LlmConfigReader.DEFAULT_BASE_URL,
-                LlmConfigReader.DEFAULT_MODEL);
+                LlmConfigReader.DEFAULT_MODEL, 30);
     }
 
     @Test
@@ -248,7 +288,7 @@ public class LlmValidationRestImplTest {
                 "{\"enabled\":true,\"apiKey\":\"sk-stored\","
                         + "\"baseUrl\":\"https://api.anthropic.com/v1\",\"model\":\"claude-sonnet-4-6\"}",
                 LlmConfigReader.CONFIG_CONTEXT);
-        when(service.validate(eq("sk-stored"), eq("https://api.anthropic.com/v1/"), eq("claude-sonnet-4-6")))
+        when(service.validate(eq("sk-stored"), eq("https://api.anthropic.com/v1/"), eq("claude-sonnet-4-6"), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
 
         ValidationRequest req = new ValidationRequest();
@@ -256,7 +296,7 @@ public class LlmValidationRestImplTest {
 
         Response resp = rest.validate(req);
         assertThat(resp.getStatus(), is(200));
-        verify(service).validate("sk-stored", "https://api.anthropic.com/v1/", "claude-sonnet-4-6");
+        verify(service).validate("sk-stored", "https://api.anthropic.com/v1/", "claude-sonnet-4-6", 30);
     }
 
     @Test
@@ -267,7 +307,7 @@ public class LlmValidationRestImplTest {
                 "{\"enabled\":true,\"apiKey\":\"sk-stored\","
                         + "\"baseUrl\":\"https://api.anthropic.com/v1\",\"model\":\"claude-sonnet-4-6\"}",
                 LlmConfigReader.CONFIG_CONTEXT);
-        when(service.validate(eq("sk-typed"), eq("https://other.example/v1"), eq("claude-sonnet-4-6")))
+        when(service.validate(eq("sk-typed"), eq("https://other.example/v1"), eq("claude-sonnet-4-6"), anyInt()))
                 .thenReturn(ValidationResult.ok("good"));
 
         ValidationRequest req = new ValidationRequest();
@@ -275,13 +315,13 @@ public class LlmValidationRestImplTest {
         req.setBaseUrl("https://other.example/v1");
 
         rest.validate(req);
-        verify(service).validate("sk-typed", "https://other.example/v1", "claude-sonnet-4-6");
+        verify(service).validate("sk-typed", "https://other.example/v1", "claude-sonnet-4-6", 30);
     }
 
     @Test
     public void passesThroughFailureResult() {
         when(service.validate(eq("sk-bad"), eq(LlmConfigReader.DEFAULT_BASE_URL),
-                eq(LlmConfigReader.DEFAULT_MODEL)))
+                eq(LlmConfigReader.DEFAULT_MODEL), anyInt()))
                 .thenReturn(ValidationResult.fail("HTTP 401 from provider: bad key"));
 
         ValidationRequest req = new ValidationRequest();

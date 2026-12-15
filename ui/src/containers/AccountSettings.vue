@@ -165,6 +165,15 @@ const rcaRequestTimeoutError = computed(() =>
 const rcaMaxOutputTokensError = computed(() =>
 	maxOutputTokensError(rcaMaxOutputTokens.value)
 )
+// How long "Validate key" waits for the model's answer. Sent with the probe
+// (so a new value is tested before it is saved) and stored with the LLM config.
+const VALIDATION_TIMEOUT_DEFAULT = 30
+const llmValidationTimeoutSeconds = ref<number | string>(
+	userStore.llmConfig?.validationTimeoutSeconds ?? VALIDATION_TIMEOUT_DEFAULT
+)
+const llmValidationTimeoutError = computed(() =>
+	wholeNumberRangeError(llmValidationTimeoutSeconds.value, CLUSTER_REQUEST_TIMEOUT)
+)
 // Default clustering prompt. The operator can edit it (mirrors the RCA system
 // prompt). Keep in sync with the engine's built-in default (ALEC-301 phase 3b).
 // The default clustering prompt is served by the server (llmConfig
@@ -307,6 +316,7 @@ const llmCannotValidate = computed(
 )
 
 const validateLlm = async () => {
+	if (llmValidationTimeoutError.value) return
 	llmValidationResult.value = null
 	llmSetupCheckedFingerprint.value = null
 	llmValidating.value = true
@@ -318,7 +328,8 @@ const validateLlm = async () => {
 			enabled: llmEnabled.value,
 			autoEvaluate: llmAutoEvaluate.value,
 			baseUrl: llmBaseUrl.value.trim(),
-			model: llmModel.value.trim()
+			model: llmModel.value.trim(),
+			validationTimeoutSeconds: Number(llmValidationTimeoutSeconds.value)
 		}
 		const typedKey = llmApiKey.value.trim()
 		if (typedKey.length > 0) {
@@ -411,6 +422,8 @@ const discardLlmSetupChanges = () => {
 	// Clear Key / Remove turned the feature off; "back to where I was" turns
 	// it on again only if it was stored on (Save re-checks validation anyway).
 	llmEnabled.value = stored?.enabled ?? false
+	llmValidationTimeoutSeconds.value =
+		stored?.validationTimeoutSeconds ?? VALIDATION_TIMEOUT_DEFAULT
 	llmValidationResult.value = null
 	llmSetupCheckedFingerprint.value = null
 	if (engineBeforeRemove.value !== null) {
@@ -550,6 +563,8 @@ onMounted(async () => {
 				result.rcaRequestTimeoutSeconds ?? CLUSTER_REQUEST_TIMEOUT.default
 			rcaMaxOutputTokens.value =
 				result.rcaMaxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
+			llmValidationTimeoutSeconds.value =
+				result.validationTimeoutSeconds ?? VALIDATION_TIMEOUT_DEFAULT
 			llmDefaultSystemPrompt.value = result.defaultSystemPrompt || ''
 			llmSystemPrompt.value =
 				result.systemPrompt || result.defaultSystemPrompt || ''
@@ -600,6 +615,7 @@ const buildLLMRequest = (): TLLMConfigRequest => {
 			monthlyTokenLimit: Math.max(0, Number(llmMonthlyTokenLimit.value) || 0),
 			rcaRequestTimeoutSeconds: Number(rcaRequestTimeoutSeconds.value),
 			rcaMaxOutputTokens: Number(rcaMaxOutputTokens.value),
+			validationTimeoutSeconds: Number(llmValidationTimeoutSeconds.value),
 			clearApiKey: true
 		}
 	}
@@ -615,7 +631,8 @@ const buildLLMRequest = (): TLLMConfigRequest => {
 		dailyTokenLimit: Math.max(0, Number(llmDailyTokenLimit.value) || 0),
 		monthlyTokenLimit: Math.max(0, Number(llmMonthlyTokenLimit.value) || 0),
 		rcaRequestTimeoutSeconds: Number(rcaRequestTimeoutSeconds.value),
-		rcaMaxOutputTokens: Number(rcaMaxOutputTokens.value)
+		rcaMaxOutputTokens: Number(rcaMaxOutputTokens.value),
+		validationTimeoutSeconds: Number(llmValidationTimeoutSeconds.value)
 	}
 	if (trimmedKey.length > 0) {
 		request.apiKey = trimmedKey
@@ -665,6 +682,10 @@ const saveConfiguration = async () => {
 	// server enforces the same rules; this just fails fast with a pointer.
 	if (llmSetupSaveBlockedReason.value) {
 		notify(llmSetupSaveBlockedReason.value, true)
+		return
+	}
+	if (llmValidationTimeoutError.value) {
+		notify('Fix the validation timeout on the LLM Setup tab before saving.', true)
 		return
 	}
 	if (rcaRequestTimeoutError.value || rcaMaxOutputTokensError.value) {
@@ -767,6 +788,8 @@ const saveConfiguration = async () => {
 			CLUSTER_REQUEST_TIMEOUT.default
 		rcaMaxOutputTokens.value =
 			userStore.llmConfig?.rcaMaxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
+		llmValidationTimeoutSeconds.value =
+			userStore.llmConfig?.validationTimeoutSeconds ?? VALIDATION_TIMEOUT_DEFAULT
 		if (userStore.llmConfig?.defaultSystemPrompt) {
 			llmDefaultSystemPrompt.value = userStore.llmConfig.defaultSystemPrompt
 		}
@@ -1594,10 +1617,39 @@ const handleReEvaluate = async () => {
 					Remove LLM configuration
 				</FeatherButton>
 			</div>
+			<div class="llm-validation-timeout" data-test="llm-validation-timeout-block">
+				<div class="variables">
+					<FeatherInput
+						v-model="llmValidationTimeoutSeconds"
+						type="number"
+						label="Timeout (seconds)"
+						:min="CLUSTER_REQUEST_TIMEOUT.min"
+						:max="CLUSTER_REQUEST_TIMEOUT.max"
+						:error="llmValidationTimeoutError"
+						data-test="llm-validation-timeout"
+					/>
+				</div>
+				<div class="llm-prompt-help" data-test="llm-validation-timeout-range">
+					Validation timeout: how long <em>Validate key</em> waits for the
+					model's answer,
+					{{ CLUSTER_REQUEST_TIMEOUT.min }} to {{ CLUSTER_REQUEST_TIMEOUT.max }}
+					seconds (default {{ VALIDATION_TIMEOUT_DEFAULT }}). Raise it for a
+					slow or locally run model.
+				</div>
+				<div
+					v-if="llmValidationTimeoutError"
+					class="llm-prompt-help"
+					role="alert"
+					data-test="llm-validation-timeout-error"
+				>
+					<strong>Timeout (seconds):</strong>
+					{{ llmValidationTimeoutError }}
+				</div>
+			</div>
 			<div class="llm-validate-row">
 				<FeatherButton
 					secondary
-					:disabled="llmValidating || llmCannotValidate"
+					:disabled="llmValidating || llmCannotValidate || !!llmValidationTimeoutError"
 					data-test="llm-validate-btn"
 					@click="validateLlm"
 				>

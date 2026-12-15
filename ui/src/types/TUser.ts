@@ -58,6 +58,8 @@ export type TLLMConfigStatus = {
 	// the output token limit sent with a request (0 = none).
 	rcaRequestTimeoutSeconds?: number
 	rcaMaxOutputTokens?: number
+	// Seconds "Validate key" waits for the model's answer (default 30).
+	validationTimeoutSeconds?: number
 	apiKeyPresent: boolean
 	// True when the stored endpoint/model/key is exactly the combination that
 	// last passed "Validate key" (the server keeps that record; the UI cannot
@@ -85,6 +87,8 @@ export type TLLMConfigRequest = {
 	monthlyTokenLimit?: number
 	rcaRequestTimeoutSeconds?: number
 	rcaMaxOutputTokens?: number
+	// Seconds "Validate key" waits for the model's answer (default 30).
+	validationTimeoutSeconds?: number
 	apiKey?: string
 	clearApiKey?: boolean
 }

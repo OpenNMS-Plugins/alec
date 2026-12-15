@@ -81,6 +81,14 @@ public interface LlmSuggestionService {
      * @param apiKey  provider API key, sent as a Bearer token
      * @param baseUrl OpenAI-compatible API base URL
      * @param model   model identifier to probe
+     * @param timeoutSeconds how long to wait for the whole answer
      */
-    ValidationResult validate(String apiKey, String baseUrl, String model);
+    ValidationResult validate(String apiKey, String baseUrl, String model, int timeoutSeconds);
+
+    /** {@link #validate(String, String, String, int)} with the default timeout. */
+    default ValidationResult validate(String apiKey, String baseUrl, String model) {
+        return validate(apiKey, baseUrl, model, DEFAULT_VALIDATION_TIMEOUT_SECONDS);
+    }
+
+    int DEFAULT_VALIDATION_TIMEOUT_SECONDS = 30;
 }

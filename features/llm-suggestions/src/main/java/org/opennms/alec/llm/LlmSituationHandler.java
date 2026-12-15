@@ -151,14 +151,14 @@ public class LlmSituationHandler implements SituationHandler {
                 // putPending and completion would otherwise leave the record
                 // pending for its whole pruner lifetime, permanently blocking
                 // auto-evaluation for this situation. Treat a pending record
-                // older than PENDING_STALE_MS as failed and re-fire; the real
-                // in-flight window is bounded by the HTTP timeouts (~35s), so
-                // ten minutes is comfortably past any live call.
+                // older than the stale threshold as failed and re-fire.
                 long age = timeSource.now() - record.getRequestedAt();
-                // A call can legitimately run for the configured request
-                // timeout, so a record is never stale before that has passed.
+                // The record is stamped before the call is queued. A call can
+                // wait behind a running one for a full request timeout and then
+                // run for another, so it is never stale before twice the
+                // timeout has passed.
                 long staleAfterMs = Math.max(PENDING_STALE_MS,
-                        (config.getRequestTimeoutSeconds() + 60) * 1000L);
+                        (2L * config.getRequestTimeoutSeconds() + 60) * 1000L);
                 if (age <= staleAfterMs) {
                     LOG.debug("LLM integration: already pending for situation {}; not re-firing",
                             situationId);

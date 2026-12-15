@@ -42,6 +42,16 @@ public class ValidationRequest {
     private String baseUrl;
     private String model;
     private String apiKey;
+    // Null means "use the stored validation timeout".
+    private Integer validationTimeoutSeconds;
+
+    public Integer getValidationTimeoutSeconds() {
+        return validationTimeoutSeconds;
+    }
+
+    public void setValidationTimeoutSeconds(Integer validationTimeoutSeconds) {
+        this.validationTimeoutSeconds = validationTimeoutSeconds;
+    }
 
     public String getBaseUrl() {
         return baseUrl;

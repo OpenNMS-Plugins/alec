@@ -713,6 +713,7 @@ test('Save sends new API key + enabled flag when both provided', async () => {
 		monthlyTokenLimit: 0,
 		rcaRequestTimeoutSeconds: 120,
 		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: '',
 		apiKey: 'sk-ant-new-key'
 	})
@@ -736,6 +737,7 @@ test('Save omits apiKey when the input is blank so server preserves stored key',
 		monthlyTokenLimit: 0,
 		rcaRequestTimeoutSeconds: 120,
 		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: ''
 	})
 })
@@ -764,6 +766,7 @@ test('Clear Key sends clearApiKey=true and forces enabled=false', async () => {
 		monthlyTokenLimit: 0,
 		rcaRequestTimeoutSeconds: 120,
 		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: '',
 		clearApiKey: true
 	})
@@ -794,6 +797,7 @@ test('Auto-evaluate checkbox is exposed, defaults to true, and rides along on Sa
 		monthlyTokenLimit: 0,
 		rcaRequestTimeoutSeconds: 120,
 		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: '',
 		apiKey: 'sk-ant-fresh'
 	})
@@ -881,6 +885,7 @@ test('Endpoint + model inputs are exposed and custom values ride along on Save',
 		monthlyTokenLimit: 0,
 		rcaRequestTimeoutSeconds: 120,
 		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: '',
 		apiKey: 'sk-openai-test'
 	})
@@ -1036,6 +1041,7 @@ test('System prompt textarea is exposed and a custom prompt rides along on Save'
 		monthlyTokenLimit: 0,
 		rcaRequestTimeoutSeconds: 120,
 		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: 'You are an ACME network expert.',
 		apiKey: 'sk-ant-fresh'
 	})
@@ -1062,6 +1068,34 @@ test('Reset-to-default repopulates the prompt and disables once at the default',
 	expect(wrapper.vm.llmSystemPrompt).toBe('DEFAULT PROMPT TEXT')
 	// ...and there's now nothing to reset.
 	expect(wrapper.vm.llmSystemPromptIsCustom).toBe(false)
+})
+
+test('Validation timeout is sent with the probe, saved, and range checked', async () => {
+	const { wrapper, store } = buildWrapper()
+	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
+	const spy = vi
+		.spyOn(AlecService, 'validateLLMConfig')
+		.mockResolvedValue({ ok: true, message: 'Success — reachable' })
+	await wrapper.vm.$nextTick()
+	expect(wrapper.vm.llmValidationTimeoutSeconds).toBe(30)
+
+	wrapper.vm.llmValidationTimeoutSeconds = '5'
+	await wrapper.vm.$nextTick()
+	expect(wrapper.find('[data-test="llm-validation-timeout-error"]').text()).toContain('between 10 and 900')
+	await wrapper.vm.validateLlm()
+	expect(spy).not.toHaveBeenCalled()
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect(store.setLLMConfig).not.toHaveBeenCalled()
+
+	wrapper.vm.llmValidationTimeoutSeconds = '240'
+	await wrapper.vm.$nextTick()
+	await wrapper.vm.validateLlm()
+	await flushPromises()
+	expect(spy.mock.calls[0][0]).toMatchObject({ validationTimeoutSeconds: 240 })
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect((store.setLLMConfig as any).mock.calls[0][0].validationTimeoutSeconds).toBe(240)
 })
 
 test('Validate button calls the service with form values and shows the result', async () => {

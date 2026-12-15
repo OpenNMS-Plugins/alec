@@ -41,6 +41,8 @@ API key:: The credential used to authenticate to the endpoint. The key is write-
 
 Use the *Validate key* button to confirm that the endpoint, model, and key all work and that the model supports function calling.
 A successful validation is recorded on the OpenNMS server for that exact endpoint, model, and key; the LLM features can be enabled only against a validated setup.
+The check waits for the model's answer for the *Validation timeout* (10 to 900 seconds, default 30); raise it if a slow or locally run model fails validation with a timeout.
+If OpenNMS is behind a reverse proxy, the proxy's own read timeout must be at least as long.
 Changing any of the three requires validating again.
 
 Token budget:: Optional *Daily* and *Monthly token limit* values (`0` = no limit) that cap the tokens ALEC may spend across both LLM features. When a limit is reached, ALEC stops sending requests and shows a warning on the main page until the UTC day or month rolls over.
