@@ -107,8 +107,20 @@ public class LlmConfigReader {
             // values are treated as no limit.
             long dailyTokenLimit = Math.max(0, node.path("dailyTokenLimit").asLong(0));
             long monthlyTokenLimit = Math.max(0, node.path("monthlyTokenLimit").asLong(0));
+            // Root cause analysis request limits. Records persisted before they
+            // existed, or carrying an out-of-range value, get the defaults.
+            int requestTimeoutSeconds = node.path("rcaRequestTimeoutSeconds")
+                    .asInt(LlmSuggestionServiceImpl.DEFAULT_REQUEST_TIMEOUT_SECONDS);
+            if (!LlmSuggestionServiceImpl.isValidRequestTimeoutSeconds(requestTimeoutSeconds)) {
+                requestTimeoutSeconds = LlmSuggestionServiceImpl.DEFAULT_REQUEST_TIMEOUT_SECONDS;
+            }
+            int maxOutputTokens = node.path("rcaMaxOutputTokens")
+                    .asInt(LlmSuggestionServiceImpl.DEFAULT_MAX_OUTPUT_TOKENS);
+            if (!LlmSuggestionServiceImpl.isValidMaxOutputTokens(maxOutputTokens)) {
+                maxOutputTokens = LlmSuggestionServiceImpl.DEFAULT_MAX_OUTPUT_TOKENS;
+            }
             return Optional.of(new Config(enabled, autoEvaluate, apiKey, baseUrl, model, systemPrompt,
-                    dailyTokenLimit, monthlyTokenLimit));
+                    dailyTokenLimit, monthlyTokenLimit, requestTimeoutSeconds, maxOutputTokens));
         } catch (IOException e) {
             // Jackson parse-exception messages embed a snippet of the source
             // document — which here is the persisted config blob containing the
@@ -136,6 +148,8 @@ public class LlmConfigReader {
         private final String systemPrompt;
         private final long dailyTokenLimit;
         private final long monthlyTokenLimit;
+        private final int requestTimeoutSeconds;
+        private final int maxOutputTokens;
 
         public Config(boolean enabled, boolean autoEvaluate, String apiKey, String baseUrl, String model,
                       String systemPrompt) {
@@ -144,6 +158,16 @@ public class LlmConfigReader {
 
         public Config(boolean enabled, boolean autoEvaluate, String apiKey, String baseUrl, String model,
                       String systemPrompt, long dailyTokenLimit, long monthlyTokenLimit) {
+            this(enabled, autoEvaluate, apiKey, baseUrl, model, systemPrompt, dailyTokenLimit,
+                    monthlyTokenLimit, LlmSuggestionServiceImpl.DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                    LlmSuggestionServiceImpl.DEFAULT_MAX_OUTPUT_TOKENS);
+        }
+
+        public Config(boolean enabled, boolean autoEvaluate, String apiKey, String baseUrl, String model,
+                      String systemPrompt, long dailyTokenLimit, long monthlyTokenLimit,
+                      int requestTimeoutSeconds, int maxOutputTokens) {
+            this.requestTimeoutSeconds = requestTimeoutSeconds;
+            this.maxOutputTokens = maxOutputTokens;
             this.enabled = enabled;
             this.autoEvaluate = autoEvaluate;
             // Trim defends against keys persisted with paste artifacts (trailing
@@ -197,6 +221,16 @@ public class LlmConfigReader {
         /** Per-UTC-day token budget shared across LLM features; 0 = unlimited. */
         public long getDailyTokenLimit() {
             return dailyTokenLimit;
+        }
+
+        /** Seconds to wait for a whole root cause analysis answer. */
+        public int getRequestTimeoutSeconds() {
+            return requestTimeoutSeconds;
+        }
+
+        /** Output token limit for a root cause analysis request; 0 = none sent. */
+        public int getMaxOutputTokens() {
+            return maxOutputTokens;
         }
 
         /** Per-calendar-month token budget shared across LLM features; 0 = unlimited. */

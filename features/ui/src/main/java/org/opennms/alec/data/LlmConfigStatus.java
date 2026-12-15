@@ -41,7 +41,8 @@ import com.fasterxml.jackson.annotation.JsonPropertyOrder;
  */
 @JsonPropertyOrder({"enabled", "autoEvaluate", "baseUrl", "model", "defaultBaseUrl",
         "defaultModel", "systemPrompt", "defaultSystemPrompt", "defaultClusterPrompt",
-        "dailyTokenLimit", "monthlyTokenLimit", "apiKeyPresent", "validated"})
+        "dailyTokenLimit", "monthlyTokenLimit", "rcaRequestTimeoutSeconds", "rcaMaxOutputTokens",
+        "apiKeyPresent", "validated"})
 public class LlmConfigStatus {
 
     private final boolean enabled;
@@ -67,6 +68,9 @@ public class LlmConfigStatus {
     // last passed "Validate key" (see LlmValidationRecord). The LLM features
     // can only be enabled against a validated configuration.
     private final boolean validated;
+    // Root cause analysis request limits, always concrete (defaults applied).
+    private final int rcaRequestTimeoutSeconds;
+    private final int rcaMaxOutputTokens;
 
     public LlmConfigStatus(boolean enabled, boolean autoEvaluate, String baseUrl, String model,
                            String defaultBaseUrl, String defaultModel,
@@ -81,6 +85,19 @@ public class LlmConfigStatus {
                            String systemPrompt, String defaultSystemPrompt,
                            long dailyTokenLimit, long monthlyTokenLimit, boolean apiKeyPresent,
                            boolean validated) {
+        this(enabled, autoEvaluate, baseUrl, model, defaultBaseUrl, defaultModel, systemPrompt,
+                defaultSystemPrompt, dailyTokenLimit, monthlyTokenLimit, apiKeyPresent, validated,
+                LlmConfigImpl.DEFAULT_RCA_REQUEST_TIMEOUT_SECONDS, LlmConfigImpl.DEFAULT_RCA_MAX_OUTPUT_TOKENS);
+    }
+
+    @SuppressWarnings("java:S107")
+    public LlmConfigStatus(boolean enabled, boolean autoEvaluate, String baseUrl, String model,
+                           String defaultBaseUrl, String defaultModel,
+                           String systemPrompt, String defaultSystemPrompt,
+                           long dailyTokenLimit, long monthlyTokenLimit, boolean apiKeyPresent,
+                           boolean validated, int rcaRequestTimeoutSeconds, int rcaMaxOutputTokens) {
+        this.rcaRequestTimeoutSeconds = rcaRequestTimeoutSeconds;
+        this.rcaMaxOutputTokens = rcaMaxOutputTokens;
         this.enabled = enabled;
         this.autoEvaluate = autoEvaluate;
         this.baseUrl = baseUrl;
@@ -100,7 +117,8 @@ public class LlmConfigStatus {
         LlmConfigStatus s = from(config);
         return new LlmConfigStatus(s.enabled, s.autoEvaluate, s.baseUrl, s.model, s.defaultBaseUrl,
                 s.defaultModel, s.systemPrompt, s.defaultSystemPrompt, s.dailyTokenLimit,
-                s.monthlyTokenLimit, s.apiKeyPresent, validated);
+                s.monthlyTokenLimit, s.apiKeyPresent, validated, s.rcaRequestTimeoutSeconds,
+                s.rcaMaxOutputTokens);
     }
 
     public static LlmConfigStatus from(LlmConfig config) {
@@ -130,7 +148,10 @@ public class LlmConfigStatus {
                 LlmConfigImpl.DEFAULT_SYSTEM_PROMPT,
                 config.getDailyTokenLimit(),
                 config.getMonthlyTokenLimit(),
-                key != null && !key.isEmpty());
+                key != null && !key.isEmpty(),
+                false,
+                LlmConfigImpl.rcaRequestTimeoutOrDefault(config.getRcaRequestTimeoutSeconds()),
+                LlmConfigImpl.rcaMaxOutputTokensOrDefault(config.getRcaMaxOutputTokens()));
     }
 
     private static String nz(String s) {
@@ -185,6 +206,14 @@ public class LlmConfigStatus {
 
     public long getMonthlyTokenLimit() {
         return monthlyTokenLimit;
+    }
+
+    public int getRcaRequestTimeoutSeconds() {
+        return rcaRequestTimeoutSeconds;
+    }
+
+    public int getRcaMaxOutputTokens() {
+        return rcaMaxOutputTokens;
     }
 
     public boolean isApiKeyPresent() {

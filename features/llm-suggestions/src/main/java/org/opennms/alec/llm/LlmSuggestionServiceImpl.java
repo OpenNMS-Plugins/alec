@@ -29,6 +29,7 @@
 package org.opennms.alec.llm;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -36,6 +37,9 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +55,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import okhttp3.Call;
 import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -82,6 +87,14 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
     // target — providers that stop after the tool call (e.g. Claude) are billed
     // only for what they actually generate, so raising it costs them nothing.
     static final int MAX_TOKENS = 4096;
+    /** No {@code max_tokens} is sent: the model's own output limit applies. */
+    public static final int NO_MAX_OUTPUT_TOKENS = 0;
+    public static final int DEFAULT_MAX_OUTPUT_TOKENS = NO_MAX_OUTPUT_TOKENS;
+    public static final int MIN_MAX_OUTPUT_TOKENS = 256;
+    public static final int MAX_MAX_OUTPUT_TOKENS = 200_000;
+    public static final int DEFAULT_REQUEST_TIMEOUT_SECONDS = 120;
+    public static final int MIN_REQUEST_TIMEOUT_SECONDS = 10;
+    public static final int MAX_REQUEST_TIMEOUT_SECONDS = 900;
     static final String TOOL_NAME = "report_suggestions";
 
     // Validation probe: a small forced tool-call request, just enough to confirm
@@ -149,11 +162,19 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
     private static final int CONNECT_TIMEOUT_SECONDS = 5;
     private static final int READ_TIMEOUT_SECONDS = 30;
     private static final int WRITE_TIMEOUT_SECONDS = 30;
+    private static final long TIMEOUT_TOLERANCE_MS = 1000;
 
     private final OkHttpClient httpClient;
     private final ObjectMapper objectMapper;
     private final ExecutorService executor;
     private final Semaphore inFlight;
+    // OkHttp's read timeout restarts with every byte received; this cancels a
+    // call once the request timeout has passed in total.
+    private final ScheduledExecutorService deadlineExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "alec-llm-deadline");
+        t.setDaemon(true);
+        return t;
+    });
     private final boolean ownsExecutor;
 
     public LlmSuggestionServiceImpl() {
@@ -180,7 +201,8 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
     @Override
     public CompletableFuture<Suggestions> requestSuggestions(Situation situation, String apiKey,
                                                              String baseUrl, String model,
-                                                             String systemPrompt) {
+                                                             String systemPrompt,
+                                                             int requestTimeoutSeconds, int maxOutputTokens) {
         if (situation == null) {
             return failed(new LlmApiException("Situation is required"));
         }
@@ -203,7 +225,9 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
         }
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return doRequest(situation, apiKey, baseUrl, model, effectivePrompt);
+                return doRequest(situation, apiKey, baseUrl, model, effectivePrompt,
+                        clampRequestTimeoutSeconds(requestTimeoutSeconds),
+                        clampMaxOutputTokens(maxOutputTokens));
             } finally {
                 inFlight.release();
             }
@@ -369,11 +393,52 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
                 : "(endpoint returned no parseable error message)";
     }
 
+    public static boolean isValidRequestTimeoutSeconds(int seconds) {
+        return seconds >= MIN_REQUEST_TIMEOUT_SECONDS && seconds <= MAX_REQUEST_TIMEOUT_SECONDS;
+    }
+
+    /** Valid values are 0 (no limit) or a limit within the supported range. */
+    public static boolean isValidMaxOutputTokens(int tokens) {
+        return tokens == NO_MAX_OUTPUT_TOKENS
+                || (tokens >= MIN_MAX_OUTPUT_TOKENS && tokens <= MAX_MAX_OUTPUT_TOKENS);
+    }
+
+    static int clampRequestTimeoutSeconds(int seconds) {
+        return Math.max(MIN_REQUEST_TIMEOUT_SECONDS, Math.min(MAX_REQUEST_TIMEOUT_SECONDS, seconds));
+    }
+
+    static int clampMaxOutputTokens(int tokens) {
+        if (tokens <= NO_MAX_OUTPUT_TOKENS) {
+            return NO_MAX_OUTPUT_TOKENS;
+        }
+        return Math.max(MIN_MAX_OUTPUT_TOKENS, Math.min(MAX_MAX_OUTPUT_TOKENS, tokens));
+    }
+
+    static String timeoutMessage(int requestTimeoutSeconds) {
+        return "The LLM did not answer within " + requestTimeoutSeconds + " seconds. Raise the "
+                + "request timeout on the LLM Root Cause Analysis tab of the ALEC configuration, "
+                + "or use a faster model.";
+    }
+
+    static String truncatedMessage(int maxOutputTokens) {
+        return maxOutputTokens > NO_MAX_OUTPUT_TOKENS
+                ? "The LLM's answer was cut off at the maximum output tokens (" + maxOutputTokens
+                        + "). Raise it, or set 0 for no limit, on the LLM Root Cause Analysis tab "
+                        + "of the ALEC configuration."
+                : "The LLM's answer was cut off at the model's own output limit. Use a model with "
+                        + "a larger output limit (on a local server, a larger context window).";
+    }
+
+    // Visible for testing: shortens the whole-request deadline below the
+    // configurable minimum.
+    volatile long requestDeadlineOverrideMs = -1;
+
     private Suggestions doRequest(Situation situation, String apiKey, String baseUrl, String model,
-                                  String systemPrompt) {
+                                  String systemPrompt, int requestTimeoutSeconds, int maxOutputTokens) {
         String body;
         try {
-            body = buildRequestBody(situation, model, systemPrompt, objectMapper);
+            body = buildBody(model, systemPrompt, renderSituationForPrompt(situation), maxOutputTokens,
+                    objectMapper);
         } catch (IOException e) {
             throw new LlmApiException("Failed to build request body", e);
         }
@@ -396,7 +461,20 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
             throw new LlmApiException("Endpoint URL or API key is malformed (check for stray "
                     + "whitespace or line breaks in the key, and re-validate the endpoint)");
         }
-        try (Response response = httpClient.newCall(request).execute()) {
+        // Same connection pool and dispatcher, with this request's timeout.
+        final long deadlineMs = requestDeadlineOverrideMs > 0
+                ? requestDeadlineOverrideMs : TimeUnit.SECONDS.toMillis(requestTimeoutSeconds);
+        final Call call = httpClient.newBuilder()
+                .readTimeout(requestTimeoutSeconds, TimeUnit.SECONDS)
+                .build()
+                .newCall(request);
+        final AtomicBoolean deadlineHit = new AtomicBoolean(false);
+        final long startedAt = System.currentTimeMillis();
+        final ScheduledFuture<?> deadline = deadlineExecutor.schedule(() -> {
+            deadlineHit.set(true);
+            call.cancel();
+        }, deadlineMs, TimeUnit.MILLISECONDS);
+        try (Response response = call.execute()) {
             ResponseBody respBody = response.body();
             String text = respBody == null ? "" : respBody.string();
             if (!response.isSuccessful()) {
@@ -406,9 +484,21 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
                         "LLM API returned HTTP " + response.code() + ": "
                                 + providerError(text, objectMapper));
             }
+            if ("length".equals(firstChoiceFinishReason(objectMapper.readTree(text)))) {
+                throw new LlmApiException(truncatedMessage(maxOutputTokens));
+            }
             return parseResponse(text, objectMapper);
         } catch (IOException e) {
+            // A connect or write timeout is also a SocketTimeoutException, after
+            // seconds rather than the request timeout.
+            long elapsedMs = System.currentTimeMillis() - startedAt;
+            if (deadlineHit.get() || (e instanceof SocketTimeoutException
+                    && elapsedMs >= deadlineMs - TIMEOUT_TOLERANCE_MS)) {
+                throw new LlmApiException(timeoutMessage(requestTimeoutSeconds));
+            }
             throw new LlmApiException("Network error calling LLM", e);
+        } finally {
+            deadline.cancel(false);
         }
     }
 
@@ -470,7 +560,9 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
                             int maxTokens, ObjectMapper om) throws IOException {
         ObjectNode root = om.createObjectNode();
         root.put("model", model);
-        root.put("max_tokens", maxTokens);
+        if (maxTokens > NO_MAX_OUTPUT_TOKENS) {
+            root.put("max_tokens", maxTokens);
+        }
 
         ArrayNode messages = root.putArray("messages");
         ObjectNode systemMsg = messages.addObject();
@@ -680,6 +772,7 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
 
     /** Blueprint-invoked destroy-method. */
     public void shutdown() {
+        deadlineExecutor.shutdownNow();
         if (ownsExecutor) {
             executor.shutdown();
             try {

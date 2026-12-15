@@ -80,6 +80,22 @@ public class LlmRestImpl implements LlmRest {
         if (request == null) {
             return Response.status(Response.Status.BAD_REQUEST).entity("Missing request body").build();
         }
+        Integer rcaTimeout = request.getRcaRequestTimeoutSeconds();
+        if (rcaTimeout != null && !LlmConfigImpl.isValidRcaRequestTimeoutSeconds(rcaTimeout)) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(String.format("rcaRequestTimeoutSeconds must be between %d and %d",
+                            LlmConfigImpl.MIN_RCA_REQUEST_TIMEOUT_SECONDS,
+                            LlmConfigImpl.MAX_RCA_REQUEST_TIMEOUT_SECONDS))
+                    .build();
+        }
+        Integer rcaMaxOutputTokens = request.getRcaMaxOutputTokens();
+        if (rcaMaxOutputTokens != null && !LlmConfigImpl.isValidRcaMaxOutputTokens(rcaMaxOutputTokens)) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(String.format("rcaMaxOutputTokens must be 0 (no limit) or between %d and %d",
+                            LlmConfigImpl.MIN_RCA_MAX_OUTPUT_TOKENS,
+                            LlmConfigImpl.MAX_RCA_MAX_OUTPUT_TOKENS))
+                    .build();
+        }
 
         try {
             LlmConfig existing = readPersisted().orElse(null);
@@ -203,7 +219,17 @@ public class LlmRestImpl implements LlmRest {
                 .defaultModel(nz(defaultModel))
                 // Blank means "use the default" so clearing the textarea in the
                 // UI doesn't persist an empty system message.
-                .systemPrompt(isBlank(systemPrompt) ? LlmConfigImpl.DEFAULT_SYSTEM_PROMPT : systemPrompt);
+                .systemPrompt(isBlank(systemPrompt) ? LlmConfigImpl.DEFAULT_SYSTEM_PROMPT : systemPrompt)
+                // Request limits: the request's value when provided, else the
+                // stored one; always persisted as a concrete, in-range value.
+                .rcaRequestTimeoutSeconds(LlmConfigImpl.rcaRequestTimeoutOrDefault(
+                        request.getRcaRequestTimeoutSeconds() != null
+                                ? request.getRcaRequestTimeoutSeconds()
+                                : existing == null ? null : existing.getRcaRequestTimeoutSeconds()))
+                .rcaMaxOutputTokens(LlmConfigImpl.rcaMaxOutputTokensOrDefault(
+                        request.getRcaMaxOutputTokens() != null
+                                ? request.getRcaMaxOutputTokens()
+                                : existing == null ? null : existing.getRcaMaxOutputTokens()));
 
         if (request.isClearApiKey()) {
             // Clearing the key disables the integration but preserves the user's

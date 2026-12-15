@@ -60,12 +60,16 @@ public interface LlmSuggestionService {
      * @param systemPrompt the system prompt that frames the analysis. A blank or
      *                  null value falls back to the built-in default
      *                  ({@link LlmSuggestionServiceImpl#DEFAULT_SYSTEM_PROMPT}).
+     * @param requestTimeoutSeconds how long to wait for the whole answer
+     * @param maxOutputTokens the output token limit sent as {@code max_tokens};
+     *                  0 sends none, leaving the model's own limit
      * @return future completing with the suggestions, or completing
      *         exceptionally on any failure
      */
     CompletableFuture<Suggestions> requestSuggestions(Situation situation, String apiKey,
                                                       String baseUrl, String model,
-                                                      String systemPrompt);
+                                                      String systemPrompt,
+                                                      int requestTimeoutSeconds, int maxOutputTokens);
 
     /**
      * Synchronously probe the configured endpoint with a minimal request to

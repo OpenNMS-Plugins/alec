@@ -72,6 +72,29 @@ public class LlmConfigReaderTest {
     }
 
     @Test
+    public void rcaRequestLimitsDefaultWhenAbsentOrOutOfRange() {
+        kv.put(LlmConfigReader.CONFIG_KEY, "{\"enabled\":true,\"apiKey\":\"k\"}",
+                LlmConfigReader.CONFIG_CONTEXT);
+        LlmConfigReader.Config absent = reader.read().orElseThrow(AssertionError::new);
+        assertThat(absent.getRequestTimeoutSeconds(), equalTo(120));
+        assertThat(absent.getMaxOutputTokens(), equalTo(0));
+
+        kv.put(LlmConfigReader.CONFIG_KEY, "{\"enabled\":true,\"apiKey\":\"k\","
+                + "\"rcaRequestTimeoutSeconds\":300,\"rcaMaxOutputTokens\":8192}",
+                LlmConfigReader.CONFIG_CONTEXT);
+        LlmConfigReader.Config set = reader.read().orElseThrow(AssertionError::new);
+        assertThat(set.getRequestTimeoutSeconds(), equalTo(300));
+        assertThat(set.getMaxOutputTokens(), equalTo(8192));
+
+        kv.put(LlmConfigReader.CONFIG_KEY, "{\"enabled\":true,\"apiKey\":\"k\","
+                + "\"rcaRequestTimeoutSeconds\":1,\"rcaMaxOutputTokens\":-4}",
+                LlmConfigReader.CONFIG_CONTEXT);
+        LlmConfigReader.Config bad = reader.read().orElseThrow(AssertionError::new);
+        assertThat(bad.getRequestTimeoutSeconds(), equalTo(120));
+        assertThat(bad.getMaxOutputTokens(), equalTo(0));
+    }
+
+    @Test
     public void readReturnsEnabledFalseAndEmptyKeyForFreshlyDisabledConfig() {
         // User unticked the box; the key was never sent. Server merge keeps key absent.
         kv.put(LlmConfigReader.CONFIG_KEY,

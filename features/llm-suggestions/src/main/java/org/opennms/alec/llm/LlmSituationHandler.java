@@ -155,7 +155,11 @@ public class LlmSituationHandler implements SituationHandler {
                 // in-flight window is bounded by the HTTP timeouts (~35s), so
                 // ten minutes is comfortably past any live call.
                 long age = timeSource.now() - record.getRequestedAt();
-                if (age <= PENDING_STALE_MS) {
+                // A call can legitimately run for the configured request
+                // timeout, so a record is never stale before that has passed.
+                long staleAfterMs = Math.max(PENDING_STALE_MS,
+                        (config.getRequestTimeoutSeconds() + 60) * 1000L);
+                if (age <= staleAfterMs) {
                     LOG.debug("LLM integration: already pending for situation {}; not re-firing",
                             situationId);
                     return;
@@ -209,7 +213,8 @@ public class LlmSituationHandler implements SituationHandler {
         store.putPending(situationId, requestedAt, model);
 
         suggestionService.requestSuggestions(situation, config.getApiKey(),
-                        config.getBaseUrl(), model, config.getSystemPrompt())
+                        config.getBaseUrl(), model, config.getSystemPrompt(),
+                        config.getRequestTimeoutSeconds(), config.getMaxOutputTokens())
                 .whenComplete((suggestions, error) -> {
                     long completedAt = timeSource.now();
                     if (error != null) {

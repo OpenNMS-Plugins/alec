@@ -54,6 +54,33 @@ public class LlmConfigImpl implements LlmConfig {
      * llm-suggestions bundle (which this bundle cannot depend on). Keep the two
      * in sync.
      */
+    // Root cause analysis request limits. Mirror the constants in
+    // LlmSuggestionServiceImpl (llm-suggestions bundle), which enforces them.
+    public static final int DEFAULT_RCA_REQUEST_TIMEOUT_SECONDS = 120;
+    public static final int MIN_RCA_REQUEST_TIMEOUT_SECONDS = 10;
+    public static final int MAX_RCA_REQUEST_TIMEOUT_SECONDS = 900;
+    /** No {@code max_tokens} is sent: the model's own output limit applies. */
+    public static final int DEFAULT_RCA_MAX_OUTPUT_TOKENS = 0;
+    public static final int MIN_RCA_MAX_OUTPUT_TOKENS = 256;
+    public static final int MAX_RCA_MAX_OUTPUT_TOKENS = 200_000;
+
+    public static boolean isValidRcaRequestTimeoutSeconds(int seconds) {
+        return seconds >= MIN_RCA_REQUEST_TIMEOUT_SECONDS && seconds <= MAX_RCA_REQUEST_TIMEOUT_SECONDS;
+    }
+
+    public static boolean isValidRcaMaxOutputTokens(int tokens) {
+        return tokens == 0 || (tokens >= MIN_RCA_MAX_OUTPUT_TOKENS && tokens <= MAX_RCA_MAX_OUTPUT_TOKENS);
+    }
+
+    public static int rcaRequestTimeoutOrDefault(Integer seconds) {
+        return seconds != null && isValidRcaRequestTimeoutSeconds(seconds)
+                ? seconds : DEFAULT_RCA_REQUEST_TIMEOUT_SECONDS;
+    }
+
+    public static int rcaMaxOutputTokensOrDefault(Integer tokens) {
+        return tokens != null && isValidRcaMaxOutputTokens(tokens) ? tokens : DEFAULT_RCA_MAX_OUTPUT_TOKENS;
+    }
+
     public static final String DEFAULT_SYSTEM_PROMPT =
             "You are a senior network reliability engineer and incident responder analyzing "
                     + "correlated alarms for OpenNMS ALEC, a correlation engine that groups related "
@@ -106,6 +133,8 @@ public class LlmConfigImpl implements LlmConfig {
     // Shared "LLM Setup" token budgets (0 = unlimited).
     private final long dailyTokenLimit;
     private final long monthlyTokenLimit;
+    private final Integer rcaRequestTimeoutSeconds;
+    private final Integer rcaMaxOutputTokens;
     private final String apiKey;
     private final boolean clearApiKey;
 
@@ -119,6 +148,8 @@ public class LlmConfigImpl implements LlmConfig {
         this.systemPrompt = builder.systemPrompt;
         this.dailyTokenLimit = builder.dailyTokenLimit;
         this.monthlyTokenLimit = builder.monthlyTokenLimit;
+        this.rcaRequestTimeoutSeconds = builder.rcaRequestTimeoutSeconds;
+        this.rcaMaxOutputTokens = builder.rcaMaxOutputTokens;
         this.apiKey = builder.apiKey;
         this.clearApiKey = builder.clearApiKey;
     }
@@ -138,6 +169,8 @@ public class LlmConfigImpl implements LlmConfig {
         builder.systemPrompt = copy.getSystemPrompt();
         builder.dailyTokenLimit = copy.getDailyTokenLimit();
         builder.monthlyTokenLimit = copy.getMonthlyTokenLimit();
+        builder.rcaRequestTimeoutSeconds = copy.getRcaRequestTimeoutSeconds();
+        builder.rcaMaxOutputTokens = copy.getRcaMaxOutputTokens();
         builder.apiKey = copy.getApiKey();
         builder.clearApiKey = copy.isClearApiKey();
         return builder;
@@ -189,6 +222,16 @@ public class LlmConfigImpl implements LlmConfig {
     }
 
     @Override
+    public Integer getRcaRequestTimeoutSeconds() {
+        return rcaRequestTimeoutSeconds;
+    }
+
+    @Override
+    public Integer getRcaMaxOutputTokens() {
+        return rcaMaxOutputTokens;
+    }
+
+    @Override
     public String getApiKey() {
         return apiKey;
     }
@@ -227,6 +270,9 @@ public class LlmConfigImpl implements LlmConfig {
         // 0 = unlimited (the shipped default — no budget cap until an operator sets one).
         private long dailyTokenLimit = 0;
         private long monthlyTokenLimit = 0;
+        // Null until set, so a POST that omits them keeps the stored values.
+        private Integer rcaRequestTimeoutSeconds;
+        private Integer rcaMaxOutputTokens;
         private String apiKey;
         private boolean clearApiKey;
 
@@ -278,6 +324,16 @@ public class LlmConfigImpl implements LlmConfig {
 
         public Builder monthlyTokenLimit(long val) {
             monthlyTokenLimit = Math.max(0, val);
+            return this;
+        }
+
+        public Builder rcaRequestTimeoutSeconds(Integer val) {
+            rcaRequestTimeoutSeconds = val;
+            return this;
+        }
+
+        public Builder rcaMaxOutputTokens(Integer val) {
+            rcaMaxOutputTokens = val;
             return this;
         }
 

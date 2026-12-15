@@ -344,6 +344,33 @@ test('Save sends the request timeout and alarm cap for the LLM engine', async ()
 	expect(args[2].maxOutputTokens).toBe(8192)
 })
 
+test('Save sends the root cause analysis request limits and blocks out-of-range values', async () => {
+	const { wrapper, store } = buildWrapper()
+	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
+	await wrapper.vm.$nextTick()
+	expect(wrapper.vm.rcaRequestTimeoutSeconds).toBe(120)
+	expect(wrapper.vm.rcaMaxOutputTokens).toBe(0)
+
+	wrapper.vm.rcaRequestTimeoutSeconds = '5'
+	wrapper.vm.rcaMaxOutputTokens = '100'
+	await wrapper.vm.$nextTick()
+	expect(wrapper.find('[data-test="llm-rca-request-timeout-error"]').text()).toContain('between 10 and 900')
+	expect(wrapper.find('[data-test="llm-rca-max-output-tokens-error"]').text()).toContain('Enter 0 for no limit')
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect(store.setLLMConfig).not.toHaveBeenCalled()
+	expect(wrapper.vm.isError).toBe(true)
+
+	wrapper.vm.rcaRequestTimeoutSeconds = '300'
+	wrapper.vm.rcaMaxOutputTokens = '8192'
+	await wrapper.vm.$nextTick()
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	const request = (store.setLLMConfig as any).mock.calls[0][0]
+	expect(request.rcaRequestTimeoutSeconds).toBe(300)
+	expect(request.rcaMaxOutputTokens).toBe(8192)
+})
+
 test('Save is blocked while the LLM request timeout or alarm cap is out of range', async () => {
 	const { wrapper, store } = buildWrapper()
 	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
@@ -684,6 +711,8 @@ test('Save sends new API key + enabled flag when both provided', async () => {
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
 		systemPrompt: '',
 		apiKey: 'sk-ant-new-key'
 	})
@@ -705,6 +734,8 @@ test('Save omits apiKey when the input is blank so server preserves stored key',
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
 		systemPrompt: ''
 	})
 })
@@ -731,6 +762,8 @@ test('Clear Key sends clearApiKey=true and forces enabled=false', async () => {
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
 		systemPrompt: '',
 		clearApiKey: true
 	})
@@ -759,6 +792,8 @@ test('Auto-evaluate checkbox is exposed, defaults to true, and rides along on Sa
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
 		systemPrompt: '',
 		apiKey: 'sk-ant-fresh'
 	})
@@ -844,6 +879,8 @@ test('Endpoint + model inputs are exposed and custom values ride along on Save',
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
 		systemPrompt: '',
 		apiKey: 'sk-openai-test'
 	})
@@ -997,6 +1034,8 @@ test('System prompt textarea is exposed and a custom prompt rides along on Save'
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
 		systemPrompt: 'You are an ACME network expert.',
 		apiKey: 'sk-ant-fresh'
 	})

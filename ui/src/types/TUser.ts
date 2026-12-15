@@ -54,6 +54,10 @@ export type TLLMConfigStatus = {
 	// Shared "LLM Setup" token budgets (0 = unlimited).
 	dailyTokenLimit: number
 	monthlyTokenLimit: number
+	// Root cause analysis request limits: seconds to wait for an answer, and
+	// the output token limit sent with a request (0 = none).
+	rcaRequestTimeoutSeconds?: number
+	rcaMaxOutputTokens?: number
 	apiKeyPresent: boolean
 	// True when the stored endpoint/model/key is exactly the combination that
 	// last passed "Validate key" (the server keeps that record; the UI cannot
@@ -79,6 +83,8 @@ export type TLLMConfigRequest = {
 	// Shared "LLM Setup" token budgets (0 = unlimited).
 	dailyTokenLimit?: number
 	monthlyTokenLimit?: number
+	rcaRequestTimeoutSeconds?: number
+	rcaMaxOutputTokens?: number
 	apiKey?: string
 	clearApiKey?: boolean
 }

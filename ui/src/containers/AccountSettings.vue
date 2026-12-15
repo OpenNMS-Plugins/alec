@@ -140,15 +140,31 @@ const clusterRequestTimeoutError = computed(() =>
 const clusterMaxAlarmsError = computed(() =>
 	wholeNumberRangeError(clusterMaxAlarmsPerRequest.value, CLUSTER_MAX_ALARMS)
 )
-const clusterMaxOutputTokensError = computed(() => {
-	const value = clusterMaxOutputTokens.value
+const maxOutputTokensError = (value: number | string) => {
 	if (String(value).trim() !== '' && Number(value) === 0) {
 		return undefined
 	}
 	return wholeNumberRangeError(value, CLUSTER_MAX_OUTPUT_TOKENS)
 		? `Enter 0 for no limit, or a whole number between ${CLUSTER_MAX_OUTPUT_TOKENS.min} and ${CLUSTER_MAX_OUTPUT_TOKENS.max}.`
 		: undefined
-})
+}
+const clusterMaxOutputTokensError = computed(() =>
+	maxOutputTokensError(clusterMaxOutputTokens.value)
+)
+// Root cause analysis has the same two request limits, with the same ranges
+// (mirroring LlmConfigImpl on the server).
+const rcaRequestTimeoutSeconds = ref<number | string>(
+	userStore.llmConfig?.rcaRequestTimeoutSeconds ?? CLUSTER_REQUEST_TIMEOUT.default
+)
+const rcaMaxOutputTokens = ref<number | string>(
+	userStore.llmConfig?.rcaMaxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
+)
+const rcaRequestTimeoutError = computed(() =>
+	wholeNumberRangeError(rcaRequestTimeoutSeconds.value, CLUSTER_REQUEST_TIMEOUT)
+)
+const rcaMaxOutputTokensError = computed(() =>
+	maxOutputTokensError(rcaMaxOutputTokens.value)
+)
 // Default clustering prompt. The operator can edit it (mirrors the RCA system
 // prompt). Keep in sync with the engine's built-in default (ALEC-301 phase 3b).
 // The default clustering prompt is served by the server (llmConfig
@@ -530,6 +546,10 @@ onMounted(async () => {
 			llmDefaultModel.value = result.defaultModel || ''
 			llmDailyTokenLimit.value = result.dailyTokenLimit ?? 0
 			llmMonthlyTokenLimit.value = result.monthlyTokenLimit ?? 0
+			rcaRequestTimeoutSeconds.value =
+				result.rcaRequestTimeoutSeconds ?? CLUSTER_REQUEST_TIMEOUT.default
+			rcaMaxOutputTokens.value =
+				result.rcaMaxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
 			llmDefaultSystemPrompt.value = result.defaultSystemPrompt || ''
 			llmSystemPrompt.value =
 				result.systemPrompt || result.defaultSystemPrompt || ''
@@ -578,6 +598,8 @@ const buildLLMRequest = (): TLLMConfigRequest => {
 			systemPrompt: llmSystemPrompt.value,
 			dailyTokenLimit: Math.max(0, Number(llmDailyTokenLimit.value) || 0),
 			monthlyTokenLimit: Math.max(0, Number(llmMonthlyTokenLimit.value) || 0),
+			rcaRequestTimeoutSeconds: Number(rcaRequestTimeoutSeconds.value),
+			rcaMaxOutputTokens: Number(rcaMaxOutputTokens.value),
 			clearApiKey: true
 		}
 	}
@@ -591,7 +613,9 @@ const buildLLMRequest = (): TLLMConfigRequest => {
 		defaultModel: llmDefaultModel.value.trim(),
 		systemPrompt: llmSystemPrompt.value,
 		dailyTokenLimit: Math.max(0, Number(llmDailyTokenLimit.value) || 0),
-		monthlyTokenLimit: Math.max(0, Number(llmMonthlyTokenLimit.value) || 0)
+		monthlyTokenLimit: Math.max(0, Number(llmMonthlyTokenLimit.value) || 0),
+		rcaRequestTimeoutSeconds: Number(rcaRequestTimeoutSeconds.value),
+		rcaMaxOutputTokens: Number(rcaMaxOutputTokens.value)
 	}
 	if (trimmedKey.length > 0) {
 		request.apiKey = trimmedKey
@@ -641,6 +665,13 @@ const saveConfiguration = async () => {
 	// server enforces the same rules; this just fails fast with a pointer.
 	if (llmSetupSaveBlockedReason.value) {
 		notify(llmSetupSaveBlockedReason.value, true)
+		return
+	}
+	if (rcaRequestTimeoutError.value || rcaMaxOutputTokensError.value) {
+		notify(
+			'Fix the highlighted LLM Root Cause Analysis request limits before saving.',
+			true
+		)
 		return
 	}
 	if (
@@ -731,6 +762,11 @@ const saveConfiguration = async () => {
 		llmDefaultModel.value = userStore.llmConfig?.defaultModel ?? ''
 		llmDailyTokenLimit.value = userStore.llmConfig?.dailyTokenLimit ?? 0
 		llmMonthlyTokenLimit.value = userStore.llmConfig?.monthlyTokenLimit ?? 0
+		rcaRequestTimeoutSeconds.value =
+			userStore.llmConfig?.rcaRequestTimeoutSeconds ??
+			CLUSTER_REQUEST_TIMEOUT.default
+		rcaMaxOutputTokens.value =
+			userStore.llmConfig?.rcaMaxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
 		if (userStore.llmConfig?.defaultSystemPrompt) {
 			llmDefaultSystemPrompt.value = userStore.llmConfig.defaultSystemPrompt
 		}
@@ -1241,6 +1277,59 @@ const handleReEvaluate = async () => {
 				Requires a validated LLM. Go to the <strong>LLM Setup</strong> tab, set
 				an endpoint, model and API key, and click
 				<strong>Validate key</strong> first.
+			</div>
+			<div class="llm-field-block" data-test="llm-rca-request-limits">
+				<span class="llm-field-label">Request limits</span>
+				<div class="llm-prompt-help">
+					The request timeout covers the whole answer for one situation. If an
+					analysis fails with a timeout, raise it or use a faster model.
+					Maximum output tokens caps the length of the model's answer; an
+					answer cut off at the cap fails, so leave it at 0 (no limit) unless
+					your provider requires one.
+				</div>
+				<div class="variables">
+					<FeatherInput
+						v-model="rcaRequestTimeoutSeconds"
+						type="number"
+						label="Timeout (seconds)"
+						:min="CLUSTER_REQUEST_TIMEOUT.min"
+						:max="CLUSTER_REQUEST_TIMEOUT.max"
+						:error="rcaRequestTimeoutError"
+						data-test="llm-rca-request-timeout"
+					/>
+					<FeatherInput
+						v-model="rcaMaxOutputTokens"
+						type="number"
+						label="Maximum output tokens"
+						:min="0"
+						:max="CLUSTER_MAX_OUTPUT_TOKENS.max"
+						:error="rcaMaxOutputTokensError"
+						data-test="llm-rca-max-output-tokens"
+					/>
+				</div>
+				<div class="llm-prompt-help" data-test="llm-rca-request-limits-range">
+					Timeout: {{ CLUSTER_REQUEST_TIMEOUT.min }} to
+					{{ CLUSTER_REQUEST_TIMEOUT.max }} seconds (default
+					{{ CLUSTER_REQUEST_TIMEOUT.default }}). Maximum output tokens: 0 for
+					no limit (default), or {{ CLUSTER_MAX_OUTPUT_TOKENS.min }} to
+					{{ CLUSTER_MAX_OUTPUT_TOKENS.max }}.
+				</div>
+				<div
+					v-if="rcaRequestTimeoutError"
+					class="llm-prompt-help"
+					role="alert"
+					data-test="llm-rca-request-timeout-error"
+				>
+					<strong>Timeout (seconds):</strong> {{ rcaRequestTimeoutError }}
+				</div>
+				<div
+					v-if="rcaMaxOutputTokensError"
+					class="llm-prompt-help"
+					role="alert"
+					data-test="llm-rca-max-output-tokens-error"
+				>
+					<strong>Maximum output tokens:</strong> {{ rcaMaxOutputTokensError }}
+				</div>
 			</div>
 			<div class="llm-prompt-block" data-test="llm-prompt-block">
 				<div class="llm-prompt-header">
