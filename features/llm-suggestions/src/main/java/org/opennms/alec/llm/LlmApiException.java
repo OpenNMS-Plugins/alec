@@ -42,4 +42,29 @@ public class LlmApiException extends RuntimeException {
     public LlmApiException(String message, Throwable cause) {
         super(message, cause);
     }
+
+    // Tokens the provider billed for an answer that could not be used.
+    private transient Suggestions.TokenUsage usage;
+    private boolean refused;
+
+    /** A request ALEC declined to send, as opposed to one that was sent and failed. */
+    public static LlmApiException refused(String message) {
+        LlmApiException e = new LlmApiException(message);
+        e.refused = true;
+        return e;
+    }
+
+    public LlmApiException withUsage(Suggestions.TokenUsage tokenUsage) {
+        this.usage = tokenUsage;
+        return this;
+    }
+
+    /** @return the billed tokens, or null when none were reported */
+    public Suggestions.TokenUsage getUsage() {
+        return usage;
+    }
+
+    public boolean isRefused() {
+        return refused;
+    }
 }

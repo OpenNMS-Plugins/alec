@@ -95,6 +95,12 @@ public class LlmEngineFactory implements EngineFactory {
         engine.setClusterRequestIntervalMs(clusterFrequencyMs);
         engine.setTickResolutionMs(Math.min(clusterFrequencyMs, LlmClusterEngine.RECONCILE_INTERVAL_MS));
         lastEngine = engine;
+        // Do not keep a stopped engine (and its alarm graph) reachable.
+        engine.setOnDestroyed(() -> {
+            if (lastEngine == engine) {
+                lastEngine = null;
+            }
+        });
         return engine;
     }
 
@@ -155,6 +161,11 @@ public class LlmEngineFactory implements EngineFactory {
      * @return the request status of the most recently created engine, or null
      *         when none has been created
      */
+    // Visible for testing.
+    LlmClusterEngine lastEngine() {
+        return lastEngine;
+    }
+
     public LlmClusterStatus getStatus() {
         LlmClusterEngine engine = lastEngine;
         if (engine != null && engine.isDestroyed()) {

@@ -186,6 +186,16 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     private volatile long clusterRequestIntervalMs = RECONCILE_INTERVAL_MS;
     // Wall-clock of the last dispatched request; 0 so the first tick issues one.
     private volatile long lastRequestAtMs = 0L;
+    // After a failed request the next one waits, longer with each failure in a
+    // row: a request that keeps timing out would otherwise be re-sent as soon
+    // as it ended, and a timeout records no tokens for the budget to stop it.
+    static final long FAILURE_BACKOFF_MS = 60_000L;
+    static final long MAX_FAILURE_BACKOFF_MS = 15 * 60_000L;
+    // Time the next request must leave after the last one was dispatched; 0
+    // when the last request succeeded.
+    private volatile long failureWaitMs = 0L;
+    // Called once when the engine stops.
+    private volatile Runnable onDestroyed;
     // The LLM config read at the start of the current tick (on the tick thread),
     // reused by cluster() so the config KV store is not read twice per tick.
     private volatile LlmConfig tickConfig;
@@ -367,6 +377,9 @@ public class LlmClusterEngine extends AbstractClusterEngine {
         if (timestampInMillis - lastRequestAtMs < clusterRequestIntervalMs) {
             return; // a request was issued within the configured frequency; not due yet
         }
+        if (timestampInMillis - lastRequestAtMs < failureWaitMs) {
+            return; // the last request failed; waiting before the next one
+        }
         if (!requestInFlight.compareAndSet(false, true)) {
             return; // previous request still running; don't pile up
         }
@@ -515,12 +528,29 @@ public class LlmClusterEngine extends AbstractClusterEngine {
             lastRequestDurationMs = Math.max(0, durationMs);
             if (outcome == LlmClusterStatus.Outcome.SUCCESS) {
                 consecutiveFailures = 0;
+                failureWaitMs = 0L;
                 lastSuccessAt = System.currentTimeMillis();
             } else {
                 consecutiveFailures++;
+                long backoffMs = failureBackoffMs(consecutiveFailures);
+                // Measured from the dispatch, so it covers the time the failed
+                // request itself took.
+                failureWaitMs = lastRequestDurationMs + backoffMs;
+                LOG.warn("LLM clustering: waiting {} seconds before the next request after {} failed "
+                        + "request(s) in a row", backoffMs / 1000, consecutiveFailures);
             }
             return consecutiveFailures;
         }
+    }
+
+    /** 1 minute after the first failure, doubling up to 15 minutes. */
+    static long failureBackoffMs(int failuresInARow) {
+        int doublings = Math.min(Math.max(0, failuresInARow - 1), 10);
+        return Math.min(FAILURE_BACKOFF_MS << doublings, MAX_FAILURE_BACKOFF_MS);
+    }
+
+    void setOnDestroyed(Runnable onDestroyed) {
+        this.onDestroyed = onDestroyed;
     }
 
     private void warnIfSlow(long durationMs, int alarmsInRequest) {
@@ -590,6 +620,11 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     @Override
     public void onDestroy() {
         destroyed = true;
+        final Runnable callback = onDestroyed;
+        onDestroyed = null;
+        if (callback != null) {
+            callback.run();
+        }
         // Abort a request that is still on the wire: a replaced engine would
         // otherwise keep the LLM server busy until the timeout, delaying the
         // engine that replaced it.

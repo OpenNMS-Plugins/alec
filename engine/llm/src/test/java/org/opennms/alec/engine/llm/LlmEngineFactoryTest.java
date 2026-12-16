@@ -152,4 +152,18 @@ public class LlmEngineFactoryTest {
         assertThat(params, org.hamcrest.CoreMatchers.containsString("llm"));
         assertThat(params, org.hamcrest.CoreMatchers.containsString("300000"));
     }
+
+    @Test
+    public void stoppedEngineIsReleasedWithoutDroppingItsReplacement() {
+        LlmClusterEngine first = factory.createEngine(new MetricRegistry());
+        first.onDestroy();
+        assertThat(factory.lastEngine() == null, is(true));
+
+        LlmClusterEngine second = factory.createEngine(new MetricRegistry());
+        LlmClusterEngine third = factory.createEngine(new MetricRegistry());
+        second.onDestroy(); // an older engine stopping must not drop the current one
+        assertThat(factory.lastEngine() == third, is(true));
+        third.onDestroy();
+        assertThat(factory.lastEngine() == null, is(true));
+    }
 }

@@ -230,6 +230,55 @@ public class LlmSituationHandlerTest {
     }
 
     @Test
+    public void refusedRequestDoesNotUseUpAnAttempt() {
+        writeConfig(true, "sk-ant-key");
+        CompletableFuture<Suggestions> refused = new CompletableFuture<>();
+        refused.completeExceptionally(LlmApiException.refused("Too many in-flight LLM requests; dropping"));
+        when(service.requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt()))
+                .thenReturn(refused);
+        Situation situation = stubSituation(1L);
+
+        for (int i = 1; i <= 5; i++) {
+            mockNow += LlmSituationHandler.RETRY_BACKOFF_MS;
+            handler.onSituation(situation);
+            verify(service, times(i)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+            SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
+            assertThat(r.getAttempts(), equalTo(0));
+            assertThat(r.getError(), equalTo("Too many in-flight LLM requests; dropping"));
+        }
+    }
+
+    @Test
+    public void stalePendingRecordOnItsLastAttemptIsMarkedFailed() {
+        writeConfig(true, "sk-ant-key");
+        store.putPending(stubKey(1L), 500L, LlmConfigReader.DEFAULT_MODEL, LlmSituationHandler.MAX_AUTO_ATTEMPTS);
+        mockNow = 500L + LlmSituationHandler.PENDING_STALE_MS + 1;
+
+        handler.onSituation(stubSituation(1L));
+
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+        SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
+        assertThat(r.getStatus(), equalTo(SuggestionRecord.STATUS_FAILED));
+        assertThat(r.getError(), equalTo("The analysis did not finish." + LlmSituationHandler.RETRIES_STOPPED));
+        assertThat(r.getAttempts(), equalTo(LlmSituationHandler.MAX_AUTO_ATTEMPTS));
+    }
+
+    @Test
+    public void tokensBilledForACutOffAnswerCountTowardsTheBudget() {
+        writeConfig(true, "sk-ant-key");
+        mockNow = System.currentTimeMillis();
+        CompletableFuture<Suggestions> cutOff = new CompletableFuture<>();
+        cutOff.completeExceptionally(new LlmApiException("cut off")
+                .withUsage(new Suggestions.TokenUsage(1200L, 4096L, 0L, 0L)));
+        when(service.requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt()))
+                .thenReturn(cutOff);
+
+        handler.onSituation(stubSituation(1L));
+
+        assertThat(usageStore.tokensUsedSince(mockNow - 1), equalTo(5296L));
+    }
+
+    @Test
     public void skipsWhenExistingRecordIsReady() {
         writeConfig(true, "sk-ant-key");
         store.putReady(stubKey(1L), 500L, 600L, LlmConfigReader.DEFAULT_MODEL,

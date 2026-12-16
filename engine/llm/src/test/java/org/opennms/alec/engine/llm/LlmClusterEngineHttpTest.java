@@ -172,6 +172,38 @@ public class LlmClusterEngineHttpTest {
     }
 
     @Test
+    public void failedRequestIsNotRepeatedUntilTheBackoffHasPassed() throws Exception {
+        status = 429;
+        engine.setClusterRequestIntervalMs(1_000);
+        long t0 = System.currentTimeMillis();
+        engine.maybeStartClusteringRequest(t0, alarms(), null, config());
+        awaitOutcome(Outcome.HTTP_ERROR);
+        assertThat(requests.get(), equalTo(1));
+
+        // Due by the re-cluster interval, but still inside the one minute wait.
+        engine.maybeStartClusteringRequest(t0 + 30_000, alarms(), null, config());
+        assertThat(engine.getStatus().isRequestInFlight(), equalTo(false));
+        assertThat(requests.get(), equalTo(1));
+
+        status = 200;
+        engine.maybeStartClusteringRequest(t0 + 70_000, alarms(), null, config());
+        awaitOutcome(Outcome.SUCCESS);
+        assertThat(requests.get(), equalTo(2));
+
+        // A success clears the wait.
+        engine.maybeStartClusteringRequest(t0 + 72_000, alarms(), null, config());
+        awaitRequests(3);
+    }
+
+    @Test
+    public void backoffDoublesUpToFifteenMinutes() {
+        assertThat(LlmClusterEngine.failureBackoffMs(1), equalTo(60_000L));
+        assertThat(LlmClusterEngine.failureBackoffMs(2), equalTo(120_000L));
+        assertThat(LlmClusterEngine.failureBackoffMs(5), equalTo(900_000L));
+        assertThat(LlmClusterEngine.failureBackoffMs(500), equalTo(900_000L));
+    }
+
+    @Test
     public void onlyOneRequestRunsAtATime() throws Exception {
         hold = true;
         send();

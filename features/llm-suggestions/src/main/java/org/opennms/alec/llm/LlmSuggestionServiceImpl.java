@@ -223,7 +223,7 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
                 (systemPrompt == null || systemPrompt.trim().isEmpty())
                         ? DEFAULT_SYSTEM_PROMPT : systemPrompt;
         if (!inFlight.tryAcquire()) {
-            return failed(new LlmApiException("Too many in-flight LLM requests; dropping"));
+            return failed(LlmApiException.refused("Too many in-flight LLM requests; dropping"));
         }
         return CompletableFuture.supplyAsync(() -> {
             try {
@@ -536,12 +536,14 @@ public class LlmSuggestionServiceImpl implements LlmSuggestionService {
             }
             // An answer that reports the token limit but still carries a
             // complete tool call is usable; only an unusable one is cut off.
-            final boolean hitTokenLimit = "length".equals(firstChoiceFinishReason(objectMapper.readTree(text)));
+            final JsonNode root = objectMapper.readTree(text);
+            final boolean hitTokenLimit = "length".equals(firstChoiceFinishReason(root));
             try {
                 return parseResponse(text, objectMapper);
             } catch (LlmApiException | IOException e) {
                 if (hitTokenLimit) {
-                    throw new LlmApiException(truncatedMessage(maxOutputTokens));
+                    // The cut-off answer was still billed.
+                    throw new LlmApiException(truncatedMessage(maxOutputTokens)).withUsage(readUsage(root));
                 }
                 throw e;
             }

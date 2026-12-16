@@ -180,8 +180,15 @@ public class LlmSituationHandler implements SituationHandler {
             }
             // status == failed (or stale pending) → retry, a limited number
             // of times and not immediately.
-            int previousAttempts = Math.max(1, record.getAttempts());
+            int previousAttempts = record.getAttempts();
             if (previousAttempts >= MAX_AUTO_ATTEMPTS) {
+                if (SuggestionRecord.STATUS_PENDING.equals(status)) {
+                    // The last allowed attempt never finished: say so, rather
+                    // than leave the situation pending for good.
+                    store.putFailed(situationId, record.getRequestedAt(), timeSource.now(),
+                            record.getModel(), "The analysis did not finish." + RETRIES_STOPPED,
+                            previousAttempts);
+                }
                 LOG.debug("LLM integration: {} attempts failed for situation {}; not retrying",
                         previousAttempts, situationId);
                 return;
@@ -189,7 +196,7 @@ public class LlmSituationHandler implements SituationHandler {
             if (SuggestionRecord.STATUS_FAILED.equals(status)) {
                 long failedAt = record.getCompletedAt() != null
                         ? record.getCompletedAt() : record.getRequestedAt();
-                long waitMs = RETRY_BACKOFF_MS << (previousAttempts - 1);
+                long waitMs = RETRY_BACKOFF_MS << Math.max(0, previousAttempts - 1);
                 if (timeSource.now() - failedAt < waitMs) {
                     LOG.debug("LLM integration: situation {} failed recently; not retrying yet",
                             situationId);
@@ -255,8 +262,15 @@ public class LlmSituationHandler implements SituationHandler {
                                 ? cause.getClass().getSimpleName()
                                 : cause.getMessage();
                         LOG.warn("LLM suggestion failed for situation {}: {}", situationId, reason);
+                        LlmApiException apiError = cause instanceof LlmApiException
+                                ? (LlmApiException) cause : null;
+                        // A request that was refused was never sent, and does
+                        // not use up one of the attempts.
+                        int attempts = apiError != null && apiError.isRefused() ? attempt - 1 : attempt;
                         store.putFailed(situationId, requestedAt, completedAt, model,
-                                attempt >= MAX_AUTO_ATTEMPTS ? reason + RETRIES_STOPPED : reason, attempt);
+                                attempts >= MAX_AUTO_ATTEMPTS ? reason + RETRIES_STOPPED : reason, attempts);
+                        Suggestions.TokenUsage billed = apiError != null && apiError.getUsage() != null
+                                ? apiError.getUsage() : Suggestions.TokenUsage.empty();
                         // Record the failed attempt too — call count and success rate matter
                         // for the dashboard even when no tokens were billed.
                         usageStore.record(UsageRecord.newBuilder()
@@ -264,6 +278,10 @@ public class LlmSituationHandler implements SituationHandler {
                                 .situationId(situationId)
                                 .model(model)
                                 .success(false)
+                                .inputTokens(billed.getInputTokens())
+                                .outputTokens(billed.getOutputTokens())
+                                .cacheReadInputTokens(billed.getCacheReadInputTokens())
+                                .cacheCreationInputTokens(billed.getCacheCreationInputTokens())
                                 .build());
                         return;
                     }

@@ -131,6 +131,19 @@ public class LlmSuggestionServiceHttpTest {
     }
 
     @Test
+    public void cutOffAnswerCarriesTheTokensItWasBilled() throws Exception {
+        answer = CUT_OFF.replace("}]}", "}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":4096}}");
+        try {
+            request(120, 4096);
+            fail("expected a failure");
+        } catch (ExecutionException e) {
+            Suggestions.TokenUsage usage = ((LlmApiException) e.getCause()).getUsage();
+            assertThat(usage.getInputTokens(), equalTo(1200L));
+            assertThat(usage.getOutputTokens(), equalTo(4096L));
+        }
+    }
+
+    @Test
     public void slowAnswerFailsAtTheRequestTimeoutAndNamesTheSetting() throws Exception {
         hold = true;
         service.requestDeadlineOverrideMs = 300;
