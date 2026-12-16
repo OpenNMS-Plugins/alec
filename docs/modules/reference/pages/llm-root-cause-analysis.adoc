@@ -55,7 +55,7 @@ Below the fields, a *Last 30 days* summary shows total tokens and a per-call bre
 . Choose automatic or on-demand evaluation and, optionally, edit the system prompt.
 . Click *Save Changes*.
 
-Automatically AI Evaluate new situations:: When enabled (the default), every new situation is analyzed automatically. When disabled, situations are not analyzed until you click *Re-evaluate* on the situation's *AI Suggestions* tab.
+Automatically AI Evaluate new situations:: When enabled (the default), every new situation is analyzed automatically. When disabled, situations are not analyzed until you click *Re-evaluate* on the situation's *AI Suggestions* tab. An automatic analysis that fails is retried when the situation is next updated, after a wait of one minute and then two, and at most three times in total; after that, use *Re-evaluate*.
 
 System prompt:: The instructions sent to the model for every analysis. Customize it to add site-specific context such as your topology, naming conventions, escalation policy, or the vendors you use. A *Reset to default* control restores the built-in prompt; clearing the field also falls back to the default. The situation's alarms are appended automatically — do not paste alarm data into this field.
 

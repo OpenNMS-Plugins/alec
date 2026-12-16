@@ -73,6 +73,16 @@ public class LlmSituationHandler implements SituationHandler {
      */
     static final long PENDING_STALE_MS = 10 * 60 * 1000L;
 
+    /**
+     * Automatic attempts per situation. A failed analysis is otherwise retried
+     * on every update of the situation, each retry a full, billed request.
+     */
+    static final int MAX_AUTO_ATTEMPTS = 3;
+    /** Wait after the first failure before retrying; doubles with each attempt. */
+    static final long RETRY_BACKOFF_MS = 60 * 1000L;
+    static final String RETRIES_STOPPED = " Automatic retries stopped after " + MAX_AUTO_ATTEMPTS
+            + " attempts; use Re-evaluate to try again.";
+
     private final LlmConfigReader configReader;
     private final LlmSuggestionService suggestionService;
     private final SuggestionStore store;
@@ -138,6 +148,7 @@ public class LlmSituationHandler implements SituationHandler {
         }
 
         Optional<SuggestionRecord> existing = store.get(situationId);
+        int attempt = 1;
         if (existing.isPresent()) {
             SuggestionRecord record = existing.get();
             String status = record.getStatus();
@@ -167,13 +178,32 @@ public class LlmSituationHandler implements SituationHandler {
                 LOG.warn("LLM integration: pending record for situation {} is {} ms old "
                         + "(stale — likely a restart mid-call); re-firing", situationId, age);
             }
-            // status == failed (or stale pending) → fall through and retry
+            // status == failed (or stale pending) → retry, a limited number
+            // of times and not immediately.
+            int previousAttempts = Math.max(1, record.getAttempts());
+            if (previousAttempts >= MAX_AUTO_ATTEMPTS) {
+                LOG.debug("LLM integration: {} attempts failed for situation {}; not retrying",
+                        previousAttempts, situationId);
+                return;
+            }
+            if (SuggestionRecord.STATUS_FAILED.equals(status)) {
+                long failedAt = record.getCompletedAt() != null
+                        ? record.getCompletedAt() : record.getRequestedAt();
+                long waitMs = RETRY_BACKOFF_MS << (previousAttempts - 1);
+                if (timeSource.now() - failedAt < waitMs) {
+                    LOG.debug("LLM integration: situation {} failed recently; not retrying yet",
+                            situationId);
+                    return;
+                }
+            }
+            attempt = previousAttempts + 1;
         }
 
         // INFO is intentional — one log line per LLM call gives a clear
         // signal of work happening at the right granularity for ops.
-        LOG.info("LLM integration: requesting suggestions for situation {}", situationId);
-        analyzeAndStore(situation, situationId, config);
+        LOG.info("LLM integration: requesting suggestions for situation {} (attempt {})",
+                situationId, attempt);
+        analyzeAndStore(situation, situationId, config, attempt);
     }
 
     /**
@@ -194,11 +224,12 @@ public class LlmSituationHandler implements SituationHandler {
         if (!config.isEnabled() || !config.hasApiKey()) {
             return;
         }
-        analyzeAndStore(situation, situationId, config);
+        // A manual request starts the count again.
+        analyzeAndStore(situation, situationId, config, 1);
     }
 
     private void analyzeAndStore(Situation situation, String situationId,
-                                 LlmConfigReader.Config config) {
+                                 LlmConfigReader.Config config, int attempt) {
         final long requestedAt = timeSource.now();
         // Shared token-budget gate: if the daily or monthly cap is reached, do
         // NOT issue the request. The main page surfaces the same status via
@@ -210,7 +241,7 @@ public class LlmSituationHandler implements SituationHandler {
             return;
         }
         final String model = config.getModel();
-        store.putPending(situationId, requestedAt, model);
+        store.putPending(situationId, requestedAt, model, attempt);
 
         suggestionService.requestSuggestions(situation, config.getApiKey(),
                         config.getBaseUrl(), model, config.getSystemPrompt(),
@@ -224,8 +255,8 @@ public class LlmSituationHandler implements SituationHandler {
                                 ? cause.getClass().getSimpleName()
                                 : cause.getMessage();
                         LOG.warn("LLM suggestion failed for situation {}: {}", situationId, reason);
-                        store.putFailed(situationId, requestedAt, completedAt,
-                                model, reason);
+                        store.putFailed(situationId, requestedAt, completedAt, model,
+                                attempt >= MAX_AUTO_ATTEMPTS ? reason + RETRIES_STOPPED : reason, attempt);
                         // Record the failed attempt too — call count and success rate matter
                         // for the dashboard even when no tokens were billed.
                         usageStore.record(UsageRecord.newBuilder()

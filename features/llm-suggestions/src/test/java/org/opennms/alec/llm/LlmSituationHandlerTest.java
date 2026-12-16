@@ -38,6 +38,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -187,6 +188,48 @@ public class LlmSituationHandlerTest {
     }
 
     @Test
+    public void failedAnalysisIsRetriedAfterABackoffAndOnlyThreeTimes() {
+        writeConfig(true, "sk-ant-key");
+        CompletableFuture<Suggestions> failing = new CompletableFuture<>();
+        failing.completeExceptionally(new LlmApiException("boom"));
+        when(service.requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt()))
+                .thenReturn(failing);
+        Situation situation = stubSituation(1L);
+
+        mockNow = 1_000L;
+        handler.onSituation(situation); // attempt 1 fails
+        SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
+        assertThat(r.getAttempts(), equalTo(1));
+        assertThat(r.getError(), equalTo("boom"));
+
+        mockNow += LlmSituationHandler.RETRY_BACKOFF_MS - 1;
+        handler.onSituation(situation); // too soon
+        verify(service, times(1)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        mockNow += 1;
+        handler.onSituation(situation); // attempt 2 fails
+        verify(service, times(2)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        mockNow += 2 * LlmSituationHandler.RETRY_BACKOFF_MS - 1;
+        handler.onSituation(situation); // backoff doubled
+        verify(service, times(2)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        mockNow += 1;
+        handler.onSituation(situation); // attempt 3 fails: the last automatic one
+        r = store.get(stubKey(1L)).orElseThrow();
+        assertThat(r.getAttempts(), equalTo(3));
+        assertThat(r.getError(), equalTo("boom" + LlmSituationHandler.RETRIES_STOPPED));
+
+        mockNow += 24 * 3_600_000L;
+        handler.onSituation(situation);
+        verify(service, times(3)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        handler.forceReanalyze(situation); // Re-evaluate starts the count again
+        verify(service, times(4)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+        assertThat(store.get(stubKey(1L)).orElseThrow().getAttempts(), equalTo(1));
+    }
+
+    @Test
     public void skipsWhenExistingRecordIsReady() {
         writeConfig(true, "sk-ant-key");
         store.putReady(stubKey(1L), 500L, 600L, LlmConfigReader.DEFAULT_MODEL,
@@ -201,6 +244,7 @@ public class LlmSituationHandlerTest {
         store.putFailed(stubKey(1L), 500L, 600L, LlmConfigReader.DEFAULT_MODEL, "old error");
         when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt()))
                 .thenReturn(new CompletableFuture<>()); // pending, never completes
+        mockNow = 600L + LlmSituationHandler.RETRY_BACKOFF_MS; // past the retry backoff
 
         handler.onSituation(stubSituation(1L));
 
@@ -208,7 +252,8 @@ public class LlmSituationHandlerTest {
         // Pending record overwrites the previous failed one.
         SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
         assertThat(r.getStatus(), equalTo(SuggestionRecord.STATUS_PENDING));
-        assertThat(r.getRequestedAt(), equalTo(1_000L));
+        assertThat(r.getRequestedAt(), equalTo(mockNow));
+        assertThat(r.getAttempts(), equalTo(2));
     }
 
     // --- happy path: pending -> ready ---
