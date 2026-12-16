@@ -207,9 +207,16 @@ public class EngineRestImpl implements EngineRest {
      */
     static Response validateLlmParameters(EngineParameter p) {
         StringBuilder problems = new StringBuilder();
+        // Absent or non-positive means "use the default"; see configureAndStoreLlm.
+        Integer frequency = p.getClusterFrequencyMs();
+        if (frequency != null && frequency > 0 && !LlmEngineFactory.isValidClusterFrequencyMs(frequency)) {
+            problems.append(String.format("clusterFrequencyMs must be between %d and %d",
+                    LlmEngineFactory.MIN_CLUSTER_FREQUENCY_MS, LlmEngineFactory.MAX_CLUSTER_FREQUENCY_MS));
+        }
         Integer timeout = p.getRequestTimeoutSeconds();
         if (timeout != null && !LlmEngineFactory.isValidRequestTimeoutSeconds(timeout)) {
-            problems.append(String.format("requestTimeoutSeconds must be between %d and %d",
+            problems.append(problems.length() > 0 ? "; " : "")
+                    .append(String.format("requestTimeoutSeconds must be between %d and %d",
                     LlmEngineFactory.MIN_REQUEST_TIMEOUT_SECONDS, LlmEngineFactory.MAX_REQUEST_TIMEOUT_SECONDS));
         }
         Integer maxAlarms = p.getMaxAlarmsPerRequest();
@@ -262,15 +269,17 @@ public class EngineRestImpl implements EngineRest {
         // getClusterFrequencyMs() is a nullable Integer ("null when unset") and
         // feeds a long setter (setClusterFrequencyMs) plus the engine's tick
         // resolution — a null NPEs and a 0/negative would set a zero-interval
-        // tick. Clamp null/<=0 to the engine default. Clamping (not a 400) is
-        // deliberate: the constructor replays persisted config through this path
-        // at startup and swallows any error Response, so a bad persisted record
-        // must still yield a usable engine rather than silently leave the wrong
-        // one running.
+        // tick. A REST save is range-checked before it gets here; null/<=0 gets
+        // the engine default and anything else is clamped into range. Clamping
+        // (not a 400) is deliberate: the constructor replays persisted config
+        // through this path at startup and swallows any error Response, so a
+        // bad persisted record must still yield a usable engine rather than
+        // silently leave the wrong one running.
         Integer requestedFreq = engineParameter.getClusterFrequencyMs();
         long clusterFrequencyMs = (requestedFreq == null || requestedFreq <= 0)
                 ? LlmEngineFactory.DEFAULT_CLUSTER_FREQUENCY_MS
-                : requestedFreq.longValue();
+                : Math.max(LlmEngineFactory.MIN_CLUSTER_FREQUENCY_MS,
+                        Math.min(LlmEngineFactory.MAX_CLUSTER_FREQUENCY_MS, requestedFreq.longValue()));
         // Same reasoning for the request timeout and alarm cap: a REST save is
         // range-checked before it gets here, so only a persisted record replayed
         // at startup can be absent (written before these settings existed) or

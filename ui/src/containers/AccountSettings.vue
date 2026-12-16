@@ -19,7 +19,6 @@ import {
 	FeatherTabContainer,
 	FeatherTabPanel
 } from '@featherds/tabs'
-import { FeatherSelect } from '@featherds/select'
 import {
 	closeAllOpenSituations,
 	getLastEngineError,
@@ -90,19 +89,13 @@ const showHellingerVars = computed(() => isClustering.value && hellinger.value)
 // --- LLM-based clustering engine (ALEC-301) ---
 const isLlmEngine = computed(() => engineName.value === CONST.ENGINE_LLM)
 // Whether the LLM setup is usable by the engine: see llmValidated below.
-// How often ALEC asks the LLM to re-cluster. Stored in ms; chosen in minutes.
-const CLUSTER_FREQUENCY_OPTIONS = [
-	{ label: 'Every minute', value: 60000 },
-	{ label: 'Every 5 minutes', value: 300000 },
-	{ label: 'Every 15 minutes', value: 900000 },
-	{ label: 'Every 30 minutes', value: 1800000 },
-	{ label: 'Every hour', value: 3600000 }
-]
-// FeatherSelect binds the selected option object; we read .value (ms) on save.
-const clusterFrequencyOption = ref(
-	CLUSTER_FREQUENCY_OPTIONS.find(
-		(o) => o.value === (userStore.engineInfo?.clusterFrequencyMs ?? 300000)
-	) ?? CLUSTER_FREQUENCY_OPTIONS[1]
+// How often ALEC asks the LLM to re-cluster. Stored in ms; entered in seconds.
+// The range mirrors the server's (LlmEngineFactory).
+const CLUSTER_INTERVAL = { default: 300, min: 30, max: 86400 }
+const clusterIntervalSeconds = ref<number | string>(
+	userStore.engineInfo?.clusterFrequencyMs
+		? Math.round(userStore.engineInfo.clusterFrequencyMs / 1000)
+		: CLUSTER_INTERVAL.default
 )
 // How long ALEC waits for one clustering answer, and how many alarms go into
 // one request. The ranges mirror the server's (LlmEngineFactory), which
@@ -136,6 +129,9 @@ const wholeNumberRangeError = (
 }
 const clusterRequestTimeoutError = computed(() =>
 	wholeNumberRangeError(clusterRequestTimeoutSeconds.value, CLUSTER_REQUEST_TIMEOUT)
+)
+const clusterIntervalError = computed(() =>
+	wholeNumberRangeError(clusterIntervalSeconds.value, CLUSTER_INTERVAL)
 )
 const clusterMaxAlarmsError = computed(() =>
 	wholeNumberRangeError(clusterMaxAlarmsPerRequest.value, CLUSTER_MAX_ALARMS)
@@ -697,7 +693,8 @@ const saveConfiguration = async () => {
 	}
 	if (
 		isLlmEngine.value &&
-		(clusterRequestTimeoutError.value ||
+		(clusterIntervalError.value ||
+			clusterRequestTimeoutError.value ||
 			clusterMaxAlarmsError.value ||
 			clusterMaxOutputTokensError.value)
 	) {
@@ -742,9 +739,7 @@ const saveConfiguration = async () => {
 	}
 	// LLM-based clustering carries its own settings (frequency + prompt).
 	if (isLlmEngine.value) {
-		overrides.clusterFrequencyMs = Number(
-			clusterFrequencyOption.value?.value ?? 300000
-		)
+		overrides.clusterFrequencyMs = Number(clusterIntervalSeconds.value) * 1000
 		overrides.clusterPrompt = clusterPrompt.value
 		overrides.requestTimeoutSeconds = Number(clusterRequestTimeoutSeconds.value)
 		overrides.maxAlarmsPerRequest = Number(clusterMaxAlarmsPerRequest.value)
@@ -1009,18 +1004,33 @@ const handleReEvaluate = async () => {
 					situations are not modified.
 				</div>
 				<div class="llm-field-block">
-					<FeatherSelect
-						label="How often to re-cluster"
-						:options="CLUSTER_FREQUENCY_OPTIONS"
-						v-model="clusterFrequencyOption"
-						text-prop="label"
-						class="llm-frequency-select"
-						data-test="llm-cluster-frequency"
-					/>
+					<span class="llm-field-label">Re-cluster interval</span>
+					<div class="variables">
+						<FeatherInput
+							v-model="clusterIntervalSeconds"
+							type="number"
+							label="Interval (seconds)"
+							:min="CLUSTER_INTERVAL.min"
+							:max="CLUSTER_INTERVAL.max"
+							:error="clusterIntervalError"
+							data-test="llm-cluster-frequency"
+						/>
+					</div>
 					<div class="llm-prompt-help">
-						Each cycle sends the current alarms + topology to the LLM. More
-						frequent means fresher situations but more token usage (counts
-						against your LLM Setup budget).
+						How often ALEC sends the current alarms + topology to the LLM:
+						{{ CLUSTER_INTERVAL.min }} to {{ CLUSTER_INTERVAL.max }} seconds
+						(default {{ CLUSTER_INTERVAL.default }}). A shorter interval means
+						fresher situations but more token usage (counts against your LLM
+						Setup budget).
+					</div>
+					<div
+						v-if="clusterIntervalError"
+						class="llm-prompt-help"
+						role="alert"
+						data-test="llm-cluster-frequency-error"
+					>
+						<strong>Interval (seconds):</strong>
+						{{ clusterIntervalError }}
 					</div>
 				</div>
 				<div class="llm-field-block" data-test="llm-cluster-request-limits">
@@ -2098,10 +2108,6 @@ const handleReEvaluate = async () => {
 	align-items: center;
 	gap: 14px;
 	flex-wrap: wrap;
-}
-
-.llm-frequency-select {
-	max-width: 280px;
 }
 
 // Editable combobox: free-text input + a suggestions dropdown toggle.

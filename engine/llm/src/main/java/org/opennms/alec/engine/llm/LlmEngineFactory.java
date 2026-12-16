@@ -38,6 +38,13 @@ public class LlmEngineFactory implements EngineFactory {
 
     // 1-hour default; overridden by EngineRestImpl when user saves config.
     public static final long DEFAULT_CLUSTER_FREQUENCY_MS = 3_600_000L;
+    /** 30 seconds to one day. */
+    public static final long MIN_CLUSTER_FREQUENCY_MS = 30_000L;
+    public static final long MAX_CLUSTER_FREQUENCY_MS = 86_400_000L;
+
+    public static boolean isValidClusterFrequencyMs(long ms) {
+        return ms >= MIN_CLUSTER_FREQUENCY_MS && ms <= MAX_CLUSTER_FREQUENCY_MS;
+    }
 
     private final KeyValueStore<String> kvStore;
     private final ObjectMapper objectMapper;

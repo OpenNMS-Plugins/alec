@@ -308,9 +308,10 @@ public class EngineRestImplTest {
 
         try (Response result = underTest.setEngineConfiguration(EngineParameterImpl.newBuilder()
                 .engineName("llm").requestTimeoutSeconds(5).maxAlarmsPerRequest(5000).maxOutputTokens(100)
-                .build())) {
+                .clusterFrequencyMs(10_000).build())) {
             assertThat(result.getStatus(), equalTo(Response.Status.BAD_REQUEST.getStatusCode()));
             String entity = (String) result.getEntity();
+            assertThat(entity.contains("clusterFrequencyMs must be between 30000 and 86400000"), equalTo(true));
             assertThat(entity.contains("requestTimeoutSeconds must be between 10 and 900"), equalTo(true));
             assertThat(entity.contains("maxAlarmsPerRequest must be between 10 and 1000"), equalTo(true));
             assertThat(entity.contains("maxOutputTokens must be 0 (no limit) or between 256 and 200000"),

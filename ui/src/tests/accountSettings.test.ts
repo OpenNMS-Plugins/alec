@@ -308,7 +308,14 @@ test('Save sends clustering frequency + prompt for the LLM engine', async () => 
 	// A stored, validated, unchanged setup needs no re-validation.
 	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
 	wrapper.vm.engineName = CONST.ENGINE_LLM
-	wrapper.vm.clusterFrequencyOption = { label: 'Every 15 minutes', value: 900000 }
+	wrapper.vm.clusterIntervalSeconds = '20'
+	await wrapper.vm.$nextTick()
+	expect(wrapper.find('[data-test="llm-cluster-frequency-error"]').text()).toContain('between 30 and 86400')
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect(store.setEngineInfo).not.toHaveBeenCalled()
+
+	wrapper.vm.clusterIntervalSeconds = '900'
 	await wrapper.vm.$nextTick()
 	await wrapper.find('[data-test="save-btn"]').trigger('click')
 	await flushPromises()

@@ -33,7 +33,7 @@ Set the endpoint, model, and API key on the *LLM Setup* tab and click *Validate 
 . On the *Correlation Engine* tab, select the *LLM Based* engine and configure the settings below.
 . Click *Save Changes*.
 
-Clustering frequency:: How often ALEC asks the LLM to re-cluster the active alarms — every minute, 5 minutes (default), 15 minutes, 30 minutes, or hour.
+Re-cluster interval: Interval (seconds):: How often ALEC asks the LLM to re-cluster the active alarms, from 30 to 86400 seconds (default 300, that is 5 minutes).
 More frequent clustering reflects changes faster but sends more requests (and, for a hosted provider, costs more).
 
 Request limits: Timeout (seconds):: How long, in seconds, ALEC waits for the LLM to answer one clustering request (10 to 900, default 120).
