@@ -111,6 +111,8 @@ export type TClusterStatus = {
 	activeAlarms: number
 	alarmsInLastRequest: number
 	alarmsOmitted: number
+	retryWaitMs: number
+	nextRequestNotBefore: number
 	warnings: string[]
 }
 

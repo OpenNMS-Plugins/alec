@@ -42,7 +42,7 @@ public class LlmClusterStatusTest {
     private static LlmClusterStatus status(Outcome outcome, String error, long durationMs,
                                            int failures, int inRequest, int omitted) {
         return new LlmClusterStatus(false, 1L, durationMs, outcome, error, 0L, failures,
-                inRequest + omitted, inRequest, omitted, 120, 200, 0, 300_000L);
+                inRequest + omitted, inRequest, omitted, 120, 200, 0, 300_000L, 0L);
     }
 
     @Test
@@ -62,7 +62,7 @@ public class LlmClusterStatusTest {
     @Test
     public void truncatedAnswerNamesTheTokenLimit() {
         LlmClusterStatus capped = new LlmClusterStatus(false, 1L, 90_000, Outcome.TRUNCATED, "cut off",
-                0L, 1, 200, 200, 0, 300, 200, 4096, 300_000L);
+                0L, 1, 200, 200, 0, 300, 200, 4096, 300_000L, 0L);
         assertThat(capped.getWarnings().size(), equalTo(1));
         assertThat(capped.getWarnings().get(0),
                 containsString("cut off at the maximum output tokens (4096)"));
@@ -91,7 +91,7 @@ public class LlmClusterStatusTest {
     @Test
     public void successSlowerThanTheIntervalWarns() {
         LlmClusterStatus slow = new LlmClusterStatus(false, 1L, 90_000, Outcome.SUCCESS, null, 1L, 0,
-                50, 50, 0, 600, 200, 0, 60_000L);
+                50, 50, 0, 600, 200, 0, 60_000L, 0L);
         List<String> warnings = slow.getWarnings();
         assertThat(warnings.size(), equalTo(1));
         assertThat(warnings.get(0), containsString("longer than the 60 second re-cluster interval"));
@@ -103,5 +103,24 @@ public class LlmClusterStatusTest {
         assertThat(warnings.size(), equalTo(1));
         assertThat(warnings.get(0),
                 containsString("150 of 350 active alarms were left out of the last clustering request"));
+    }
+
+    @Test
+    public void failureWarningSaysTheNextRequestIsDelayed() {
+        LlmClusterStatus failing = new LlmClusterStatus(false, 1_000L, 120_000, Outcome.TIMEOUT, "timeout",
+                0L, 2, 200, 200, 0, 120, 200, 0, 300_000L, 120_000L);
+        assertThat(failing.getWarnings().size(), equalTo(1));
+        assertThat(failing.getWarnings().get(0), containsString("(2 in a row)"));
+        assertThat(failing.getWarnings().get(0),
+                containsString("ALEC waits 2 minutes before the next request."));
+        assertThat(failing.getRetryWaitMs(), equalTo(120_000L));
+        assertThat(failing.getNextRequestNotBefore(), equalTo(241_000L));
+
+        LlmClusterStatus first = new LlmClusterStatus(false, 1_000L, 500, Outcome.HTTP_ERROR, "HTTP 429",
+                0L, 1, 200, 200, 0, 120, 200, 0, 300_000L, 60_000L);
+        assertThat(first.getWarnings().get(0), equalTo(
+                "The last clustering request failed: HTTP 429. ALEC waits 1 minute before the next request."));
+
+        assertThat(status(Outcome.SUCCESS, null, 20_000, 0, 50, 0).getNextRequestNotBefore(), equalTo(0L));
     }
 }

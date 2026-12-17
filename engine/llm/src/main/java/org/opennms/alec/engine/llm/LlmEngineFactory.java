@@ -176,8 +176,8 @@ public class LlmEngineFactory implements EngineFactory {
     public LlmClusterStatus getStatus() {
         LlmClusterEngine engine = lastEngine;
         if (engine != null && engine.isDestroyed()) {
-            // Stopped (for instance, another engine was selected): let it go.
-            lastEngine = null;
+            // The destroy callback releases the reference; writing it here
+            // could drop an engine created since the read above.
             return null;
         }
         return engine == null ? null : engine.getStatus();

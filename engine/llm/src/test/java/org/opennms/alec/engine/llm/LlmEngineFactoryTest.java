@@ -166,4 +166,14 @@ public class LlmEngineFactoryTest {
         third.onDestroy();
         assertThat(factory.lastEngine() == null, is(true));
     }
+
+    @Test
+    public void statusOfAStoppedEngineDoesNotWriteTheReference() {
+        LlmClusterEngine engine = factory.createEngine(new MetricRegistry());
+        engine.setOnDestroyed(() -> { });
+        engine.onDestroy();
+
+        assertThat(factory.getStatus() == null, is(true));
+        assertThat(factory.lastEngine() == engine, is(true));
+    }
 }

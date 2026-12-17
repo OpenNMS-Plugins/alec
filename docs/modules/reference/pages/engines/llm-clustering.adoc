@@ -54,15 +54,19 @@ Raise the timeout or lower the maximum alarms.
 ALEC sends one clustering request at a time.
 While a request is running, no new one is started, so a slow model lowers how often alarms are re-clustered rather than queueing requests.
 
+After a clustering request fails (a timeout, an error, or an answer cut off at the token limit), ALEC waits one minute before it sends the next one.
+The wait doubles with each further failure in a row, up to 15 minutes, and a successful request clears it.
+The wait applies in addition to the re-cluster interval, and `karaf.log` reports it in a `WARN` line.
+
 The ALEC pages show a warning banner, and `karaf.log` a `WARN` line, when clustering is not keeping up:
 
-* the last request timed out or failed (with the number of failures in a row);
+* the last request timed out or failed (with the number of failures in a row and how long ALEC waits before the next request);
 * the last answer was cut off at the output token limit;
 * the last request used at least 80% of the timeout;
 * the last request took longer than the re-cluster interval;
 * active alarms were left out of the last request because of the maximum alarms limit.
 
-The same information is available from `GET /opennms/rest/alec/engine/status`.
+The same information is available from `GET /opennms/rest/alec/engine/status`, where `nextRequestNotBefore` is the time the wait ends.
 
 Clustering prompt:: The instructions sent to the model each time it clusters.
 Customize it to add site-specific context (topology conventions, what should or should not be grouped).

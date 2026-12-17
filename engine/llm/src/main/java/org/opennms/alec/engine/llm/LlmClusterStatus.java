@@ -58,13 +58,14 @@ public final class LlmClusterStatus {
     private final int maxAlarmsPerRequest;
     private final int maxOutputTokens;
     private final long clusterFrequencyMs;
+    private final long retryWaitMs;
 
     @SuppressWarnings("java:S107")
     LlmClusterStatus(boolean requestInFlight, long lastRequestStartedAt, long lastRequestDurationMs,
                      Outcome lastOutcome, String lastError, long lastSuccessAt, int consecutiveFailures,
                      int activeAlarms, int alarmsInLastRequest, int alarmsOmitted,
                      int requestTimeoutSeconds, int maxAlarmsPerRequest, int maxOutputTokens,
-                     long clusterFrequencyMs) {
+                     long clusterFrequencyMs, long retryWaitMs) {
         this.requestInFlight = requestInFlight;
         this.lastRequestStartedAt = lastRequestStartedAt;
         this.lastRequestDurationMs = lastRequestDurationMs;
@@ -79,6 +80,7 @@ public final class LlmClusterStatus {
         this.maxAlarmsPerRequest = maxAlarmsPerRequest;
         this.maxOutputTokens = maxOutputTokens;
         this.clusterFrequencyMs = clusterFrequencyMs;
+        this.retryWaitMs = Math.max(0, retryWaitMs);
     }
 
     public boolean isRequestInFlight() {
@@ -142,6 +144,16 @@ public final class LlmClusterStatus {
         return clusterFrequencyMs;
     }
 
+    /** How long the engine waits after the last failed request before the next one, 0 when it does not wait. */
+    public long getRetryWaitMs() {
+        return retryWaitMs;
+    }
+
+    /** Epoch millis before which no new request is sent because the last one failed, 0 when there is no wait. */
+    public long getNextRequestNotBefore() {
+        return retryWaitMs == 0 ? 0 : lastRequestStartedAt + lastRequestDurationMs + retryWaitMs;
+    }
+
     /**
      * @return what an operator should know and do about the current state;
      *         empty when clustering is keeping up
@@ -175,6 +187,11 @@ public final class LlmClusterStatus {
                         + "the %d second re-cluster interval, so clustering runs less often than "
                         + "configured.", lastRequestDurationMs / 1000, clusterFrequencyMs / 1000));
             }
+        }
+        if (retryWaitMs > 0 && lastOutcome != Outcome.SUCCESS && !warnings.isEmpty()) {
+            long minutes = Math.max(1, Math.round(retryWaitMs / 60_000.0));
+            warnings.set(0, warnings.get(0) + String.format(
+                    " ALEC waits %d minute%s before the next request.", minutes, minutes == 1 ? "" : "s"));
         }
         if (alarmsOmitted > 0) {
             warnings.add(String.format("%d of %d active alarms were left out of the last clustering "

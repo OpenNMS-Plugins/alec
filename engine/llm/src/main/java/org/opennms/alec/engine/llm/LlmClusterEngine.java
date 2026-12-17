@@ -194,6 +194,8 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     // Time the next request must leave after the last one was dispatched; 0
     // when the last request succeeded.
     private volatile long failureWaitMs = 0L;
+    /** The part of {@link #failureWaitMs} that follows the failed request; guarded by statusLock. */
+    private long retryWaitMs = 0L;
     // Called once when the engine stops.
     private volatile Runnable onDestroyed;
     // The LLM config read at the start of the current tick (on the tick thread),
@@ -529,6 +531,7 @@ public class LlmClusterEngine extends AbstractClusterEngine {
             if (outcome == LlmClusterStatus.Outcome.SUCCESS) {
                 consecutiveFailures = 0;
                 failureWaitMs = 0L;
+                retryWaitMs = 0L;
                 lastSuccessAt = System.currentTimeMillis();
             } else {
                 consecutiveFailures++;
@@ -536,6 +539,7 @@ public class LlmClusterEngine extends AbstractClusterEngine {
                 // Measured from the dispatch, so it covers the time the failed
                 // request itself took.
                 failureWaitMs = lastRequestDurationMs + backoffMs;
+                retryWaitMs = backoffMs;
                 LOG.warn("LLM clustering: waiting {} seconds before the next request after {} failed "
                         + "request(s) in a row", backoffMs / 1000, consecutiveFailures);
             }
@@ -572,7 +576,7 @@ public class LlmClusterEngine extends AbstractClusterEngine {
             return new LlmClusterStatus(requestInFlight.get(), lastRequestStartedAt, lastRequestDurationMs,
                     lastOutcome, lastError, lastSuccessAt, consecutiveFailures, activeAlarms,
                     alarmsInLastRequest, alarmsOmitted, requestTimeoutSeconds, maxAlarmsPerRequest,
-                    maxOutputTokens, clusterRequestIntervalMs);
+                    maxOutputTokens, clusterRequestIntervalMs, retryWaitMs);
         }
     }
 
