@@ -46,6 +46,7 @@ import org.opennms.alec.driver.main.Driver;
 import org.opennms.alec.engine.api.EngineFactory;
 import org.opennms.alec.engine.api.EngineRegistry;
 import org.opennms.alec.engine.dbscan.DBScanEngineFactory;
+import org.opennms.alec.engine.llm.LlmClusterStatus;
 import org.opennms.alec.engine.llm.LlmEngineFactory;
 import org.opennms.integration.api.v1.distributed.KeyValueStore;
 import org.slf4j.Logger;
@@ -90,6 +91,10 @@ public class EngineRestImpl implements EngineRest {
             Response rejected = requireValidatedLlm();
             if (rejected != null) {
                 return rejected;
+            }
+            Response invalid = validateLlmParameters(engineParameter);
+            if (invalid != null) {
+                return invalid;
             }
         }
         return applyEngineConfiguration(engineParameter);
@@ -140,6 +145,16 @@ public class EngineRestImpl implements EngineRest {
     }
 
     @Override
+    public Response getEngineStatus() {
+        EngineFactory active = driver.getEngineFactory();
+        if (!(active instanceof LlmEngineFactory)) {
+            return Response.noContent().build();
+        }
+        LlmClusterStatus status = ((LlmEngineFactory) active).getStatus();
+        return status == null ? Response.noContent().build() : Response.ok().entity(status).build();
+    }
+
+    @Override
     public Response getEngineConfiguration() {
         LOG.debug("Get engine configuration");
         try {
@@ -184,6 +199,48 @@ public class EngineRestImpl implements EngineRest {
                 .build();
     }
 
+    /**
+     * Range validation for an LLM clustering save. Absent values are fine: the
+     * engine default is used and stored.
+     *
+     * @return a 400 Response describing the problem, or null when valid
+     */
+    static Response validateLlmParameters(EngineParameter p) {
+        StringBuilder problems = new StringBuilder();
+        // Absent or non-positive means "use the default"; see configureAndStoreLlm.
+        Integer frequency = p.getClusterFrequencyMs();
+        if (frequency != null && frequency > 0 && !LlmEngineFactory.isValidClusterFrequencyMs(frequency)) {
+            problems.append(String.format("clusterFrequencyMs must be between %d and %d",
+                    LlmEngineFactory.MIN_CLUSTER_FREQUENCY_MS, LlmEngineFactory.MAX_CLUSTER_FREQUENCY_MS));
+        }
+        Integer timeout = p.getRequestTimeoutSeconds();
+        if (timeout != null && !LlmEngineFactory.isValidRequestTimeoutSeconds(timeout)) {
+            problems.append(problems.length() > 0 ? "; " : "")
+                    .append(String.format("requestTimeoutSeconds must be between %d and %d",
+                    LlmEngineFactory.MIN_REQUEST_TIMEOUT_SECONDS, LlmEngineFactory.MAX_REQUEST_TIMEOUT_SECONDS));
+        }
+        Integer maxAlarms = p.getMaxAlarmsPerRequest();
+        if (maxAlarms != null && !LlmEngineFactory.isValidMaxAlarmsPerRequest(maxAlarms)) {
+            problems.append(problems.length() > 0 ? "; " : "")
+                    .append(String.format("maxAlarmsPerRequest must be between %d and %d",
+                            LlmEngineFactory.MIN_MAX_ALARMS_PER_REQUEST,
+                            LlmEngineFactory.MAX_MAX_ALARMS_PER_REQUEST));
+        }
+        Integer maxOutputTokens = p.getMaxOutputTokens();
+        if (maxOutputTokens != null && !LlmEngineFactory.isValidMaxOutputTokens(maxOutputTokens)) {
+            problems.append(problems.length() > 0 ? "; " : "")
+                    .append(String.format("maxOutputTokens must be 0 (no limit) or between %d and %d",
+                            LlmEngineFactory.MIN_MAX_OUTPUT_TOKENS,
+                            LlmEngineFactory.MAX_MAX_OUTPUT_TOKENS));
+        }
+        if (problems.length() == 0) {
+            return null;
+        }
+        return Response.status(Response.Status.BAD_REQUEST)
+                .entity("Invalid LLM clustering parameters: " + problems)
+                .build();
+    }
+
     private static void requireFinite(StringBuilder problems, String name, Double value,
                                       boolean strictlyPositive) {
         if (value == null) {
@@ -212,20 +269,45 @@ public class EngineRestImpl implements EngineRest {
         // getClusterFrequencyMs() is a nullable Integer ("null when unset") and
         // feeds a long setter (setClusterFrequencyMs) plus the engine's tick
         // resolution — a null NPEs and a 0/negative would set a zero-interval
-        // tick. Clamp null/<=0 to the engine default. Clamping (not a 400) is
-        // deliberate: the constructor replays persisted config through this path
-        // at startup and swallows any error Response, so a bad persisted record
-        // must still yield a usable engine rather than silently leave the wrong
-        // one running.
+        // tick. A REST save is range-checked before it gets here; null/<=0 gets
+        // the engine default and anything else is clamped into range. Clamping
+        // (not a 400) is deliberate: the constructor replays persisted config
+        // through this path at startup and swallows any error Response, so a
+        // bad persisted record must still yield a usable engine rather than
+        // silently leave the wrong one running.
         Integer requestedFreq = engineParameter.getClusterFrequencyMs();
         long clusterFrequencyMs = (requestedFreq == null || requestedFreq <= 0)
                 ? LlmEngineFactory.DEFAULT_CLUSTER_FREQUENCY_MS
-                : requestedFreq.longValue();
+                : Math.max(LlmEngineFactory.MIN_CLUSTER_FREQUENCY_MS,
+                        Math.min(LlmEngineFactory.MAX_CLUSTER_FREQUENCY_MS, requestedFreq.longValue()));
+        // Same reasoning for the request timeout and alarm cap: a REST save is
+        // range-checked before it gets here, so only a persisted record replayed
+        // at startup can be absent (written before these settings existed) or
+        // out of range. Fall back to the default rather than fail the engine.
+        Integer requestedTimeout = engineParameter.getRequestTimeoutSeconds();
+        int requestTimeoutSeconds =
+                (requestedTimeout == null || !LlmEngineFactory.isValidRequestTimeoutSeconds(requestedTimeout))
+                        ? LlmEngineFactory.DEFAULT_REQUEST_TIMEOUT_SECONDS
+                        : requestedTimeout;
+        Integer requestedMaxAlarms = engineParameter.getMaxAlarmsPerRequest();
+        int maxAlarmsPerRequest =
+                (requestedMaxAlarms == null || !LlmEngineFactory.isValidMaxAlarmsPerRequest(requestedMaxAlarms))
+                        ? LlmEngineFactory.DEFAULT_MAX_ALARMS_PER_REQUEST
+                        : requestedMaxAlarms;
+        Integer requestedMaxOutputTokens = engineParameter.getMaxOutputTokens();
+        int maxOutputTokens =
+                (requestedMaxOutputTokens == null
+                        || !LlmEngineFactory.isValidMaxOutputTokens(requestedMaxOutputTokens))
+                        ? LlmEngineFactory.DEFAULT_MAX_OUTPUT_TOKENS
+                        : requestedMaxOutputTokens;
 
         if (llmFactoryOpt.isPresent()) {
             LlmEngineFactory factory = (LlmEngineFactory) llmFactoryOpt.get().getEngineFactory();
             factory.setClusterFrequencyMs(clusterFrequencyMs);
             factory.setClusterPrompt(engineParameter.getClusterPrompt());
+            factory.setRequestTimeoutSeconds(requestTimeoutSeconds);
+            factory.setMaxAlarmsPerRequest(maxAlarmsPerRequest);
+            factory.setMaxOutputTokens(maxOutputTokens);
             driver.setEngineFactory(llmFactoryOpt.get().getEngineFactory());
             Response response = driverInit(driver);
             if (response != null) {
@@ -240,6 +322,9 @@ public class EngineRestImpl implements EngineRest {
                     .engineName("llm")
                     .clusterFrequencyMs((int) clusterFrequencyMs)
                     .clusterPrompt(engineParameter.getClusterPrompt())
+                    .requestTimeoutSeconds(requestTimeoutSeconds)
+                    .maxAlarmsPerRequest(maxAlarmsPerRequest)
+                    .maxOutputTokens(maxOutputTokens)
                     .build());
         } catch (JsonProcessingException e) {
             return ALECRestUtils.somethingWentWrong(e);

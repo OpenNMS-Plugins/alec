@@ -82,11 +82,27 @@ public class LlmValidationRestImpl implements LlmValidationRest {
                             + "it was saved with.)")).build();
         }
 
-        // Never log the key; the result message is key-free by construction.
-        LOG.debug("Validating LLM config: baseUrl={}, model={}, keyProvided={}",
-                baseUrl, model, !apiKey.isEmpty());
+        // The timeout the form sent (it is tested before it is saved), else the
+        // stored one.
+        int timeoutSeconds;
+        Integer requestedTimeout = req.getValidationTimeoutSeconds();
+        if (requestedTimeout == null) {
+            timeoutSeconds = stored.map(LlmConfigReader.Config::getValidationTimeoutSeconds)
+                    .orElse(LlmSuggestionService.DEFAULT_VALIDATION_TIMEOUT_SECONDS);
+        } else if (LlmSuggestionServiceImpl.isValidRequestTimeoutSeconds(requestedTimeout)) {
+            timeoutSeconds = requestedTimeout;
+        } else {
+            return Response.ok().entity(ValidationResult.fail(String.format(
+                    "The validation timeout must be between %d and %d seconds.",
+                    LlmSuggestionServiceImpl.MIN_REQUEST_TIMEOUT_SECONDS,
+                    LlmSuggestionServiceImpl.MAX_REQUEST_TIMEOUT_SECONDS))).build();
+        }
 
-        ValidationResult result = suggestionService.validate(apiKey, baseUrl, model);
+        // Never log the key; the result message is key-free by construction.
+        LOG.debug("Validating LLM config: baseUrl={}, model={}, keyProvided={}, timeout={}s",
+                baseUrl, model, !apiKey.isEmpty(), timeoutSeconds);
+
+        ValidationResult result = suggestionService.validate(apiKey, baseUrl, model, timeoutSeconds);
         if (result.isOk()) {
             // The server's own memory that THIS combination works: the
             // configuration and engine endpoints compare it against what is

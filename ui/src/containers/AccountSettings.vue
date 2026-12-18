@@ -19,7 +19,6 @@ import {
 	FeatherTabContainer,
 	FeatherTabPanel
 } from '@featherds/tabs'
-import { FeatherSelect } from '@featherds/select'
 import {
 	closeAllOpenSituations,
 	getLastEngineError,
@@ -90,19 +89,86 @@ const showHellingerVars = computed(() => isClustering.value && hellinger.value)
 // --- LLM-based clustering engine (ALEC-301) ---
 const isLlmEngine = computed(() => engineName.value === CONST.ENGINE_LLM)
 // Whether the LLM setup is usable by the engine: see llmValidated below.
-// How often ALEC asks the LLM to re-cluster. Stored in ms; chosen in minutes.
-const CLUSTER_FREQUENCY_OPTIONS = [
-	{ label: 'Every minute', value: 60000 },
-	{ label: 'Every 5 minutes', value: 300000 },
-	{ label: 'Every 15 minutes', value: 900000 },
-	{ label: 'Every 30 minutes', value: 1800000 },
-	{ label: 'Every hour', value: 3600000 }
-]
-// FeatherSelect binds the selected option object; we read .value (ms) on save.
-const clusterFrequencyOption = ref(
-	CLUSTER_FREQUENCY_OPTIONS.find(
-		(o) => o.value === (userStore.engineInfo?.clusterFrequencyMs ?? 300000)
-	) ?? CLUSTER_FREQUENCY_OPTIONS[1]
+// How often ALEC asks the LLM to re-cluster. Stored in ms; entered in seconds.
+// The range mirrors the server's (LlmEngineFactory).
+const CLUSTER_INTERVAL = { default: 300, min: 30, max: 86400 }
+const clusterIntervalSeconds = ref<number | string>(
+	userStore.engineInfo?.clusterFrequencyMs
+		? Math.round(userStore.engineInfo.clusterFrequencyMs / 1000)
+		: CLUSTER_INTERVAL.default
+)
+// How long ALEC waits for one clustering answer, and how many alarms go into
+// one request. The ranges mirror the server's (LlmEngineFactory), which
+// rejects anything outside them.
+const CLUSTER_REQUEST_TIMEOUT = { default: 120, min: 10, max: 900 }
+const CLUSTER_MAX_ALARMS = { default: 200, min: 10, max: 1000 }
+// 0 sends no max_tokens, leaving the model's own output limit in charge.
+const CLUSTER_MAX_OUTPUT_TOKENS = { default: 0, min: 256, max: 200000 }
+const clusterRequestTimeoutSeconds = ref<number | string>(
+	userStore.engineInfo?.requestTimeoutSeconds ?? CLUSTER_REQUEST_TIMEOUT.default
+)
+const clusterMaxAlarmsPerRequest = ref<number | string>(
+	userStore.engineInfo?.maxAlarmsPerRequest ?? CLUSTER_MAX_ALARMS.default
+)
+const clusterMaxOutputTokens = ref<number | string>(
+	userStore.engineInfo?.maxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
+)
+const wholeNumberRangeError = (
+	value: number | string,
+	range: { min: number; max: number }
+) => {
+	const n = Number(value)
+	const valid =
+		String(value).trim() !== '' &&
+		Number.isInteger(n) &&
+		n >= range.min &&
+		n <= range.max
+	return valid
+		? undefined
+		: `Enter a whole number between ${range.min} and ${range.max}.`
+}
+const clusterRequestTimeoutError = computed(() =>
+	wholeNumberRangeError(clusterRequestTimeoutSeconds.value, CLUSTER_REQUEST_TIMEOUT)
+)
+const clusterIntervalError = computed(() =>
+	wholeNumberRangeError(clusterIntervalSeconds.value, CLUSTER_INTERVAL)
+)
+const clusterMaxAlarmsError = computed(() =>
+	wholeNumberRangeError(clusterMaxAlarmsPerRequest.value, CLUSTER_MAX_ALARMS)
+)
+const maxOutputTokensError = (value: number | string) => {
+	if (String(value).trim() !== '' && Number(value) === 0) {
+		return undefined
+	}
+	return wholeNumberRangeError(value, CLUSTER_MAX_OUTPUT_TOKENS)
+		? `Enter 0 for no limit, or a whole number between ${CLUSTER_MAX_OUTPUT_TOKENS.min} and ${CLUSTER_MAX_OUTPUT_TOKENS.max}.`
+		: undefined
+}
+const clusterMaxOutputTokensError = computed(() =>
+	maxOutputTokensError(clusterMaxOutputTokens.value)
+)
+// Root cause analysis has the same two request limits, with the same ranges
+// (mirroring LlmConfigImpl on the server).
+const rcaRequestTimeoutSeconds = ref<number | string>(
+	userStore.llmConfig?.rcaRequestTimeoutSeconds ?? CLUSTER_REQUEST_TIMEOUT.default
+)
+const rcaMaxOutputTokens = ref<number | string>(
+	userStore.llmConfig?.rcaMaxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
+)
+const rcaRequestTimeoutError = computed(() =>
+	wholeNumberRangeError(rcaRequestTimeoutSeconds.value, CLUSTER_REQUEST_TIMEOUT)
+)
+const rcaMaxOutputTokensError = computed(() =>
+	maxOutputTokensError(rcaMaxOutputTokens.value)
+)
+// How long "Validate key" waits for the model's answer. Sent with the probe
+// (so a new value is tested before it is saved) and stored with the LLM config.
+const VALIDATION_TIMEOUT_DEFAULT = 30
+const llmValidationTimeoutSeconds = ref<number | string>(
+	userStore.llmConfig?.validationTimeoutSeconds ?? VALIDATION_TIMEOUT_DEFAULT
+)
+const llmValidationTimeoutError = computed(() =>
+	wholeNumberRangeError(llmValidationTimeoutSeconds.value, CLUSTER_REQUEST_TIMEOUT)
 )
 // Default clustering prompt. The operator can edit it (mirrors the RCA system
 // prompt). Keep in sync with the engine's built-in default (ALEC-301 phase 3b).
@@ -246,6 +312,7 @@ const llmCannotValidate = computed(
 )
 
 const validateLlm = async () => {
+	if (llmValidationTimeoutError.value) return
 	llmValidationResult.value = null
 	llmSetupCheckedFingerprint.value = null
 	llmValidating.value = true
@@ -257,7 +324,8 @@ const validateLlm = async () => {
 			enabled: llmEnabled.value,
 			autoEvaluate: llmAutoEvaluate.value,
 			baseUrl: llmBaseUrl.value.trim(),
-			model: llmModel.value.trim()
+			model: llmModel.value.trim(),
+			validationTimeoutSeconds: Number(llmValidationTimeoutSeconds.value)
 		}
 		const typedKey = llmApiKey.value.trim()
 		if (typedKey.length > 0) {
@@ -350,6 +418,8 @@ const discardLlmSetupChanges = () => {
 	// Clear Key / Remove turned the feature off; "back to where I was" turns
 	// it on again only if it was stored on (Save re-checks validation anyway).
 	llmEnabled.value = stored?.enabled ?? false
+	llmValidationTimeoutSeconds.value =
+		stored?.validationTimeoutSeconds ?? VALIDATION_TIMEOUT_DEFAULT
 	llmValidationResult.value = null
 	llmSetupCheckedFingerprint.value = null
 	if (engineBeforeRemove.value !== null) {
@@ -485,6 +555,12 @@ onMounted(async () => {
 			llmDefaultModel.value = result.defaultModel || ''
 			llmDailyTokenLimit.value = result.dailyTokenLimit ?? 0
 			llmMonthlyTokenLimit.value = result.monthlyTokenLimit ?? 0
+			rcaRequestTimeoutSeconds.value =
+				result.rcaRequestTimeoutSeconds ?? CLUSTER_REQUEST_TIMEOUT.default
+			rcaMaxOutputTokens.value =
+				result.rcaMaxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
+			llmValidationTimeoutSeconds.value =
+				result.validationTimeoutSeconds ?? VALIDATION_TIMEOUT_DEFAULT
 			llmDefaultSystemPrompt.value = result.defaultSystemPrompt || ''
 			llmSystemPrompt.value =
 				result.systemPrompt || result.defaultSystemPrompt || ''
@@ -533,6 +609,9 @@ const buildLLMRequest = (): TLLMConfigRequest => {
 			systemPrompt: llmSystemPrompt.value,
 			dailyTokenLimit: Math.max(0, Number(llmDailyTokenLimit.value) || 0),
 			monthlyTokenLimit: Math.max(0, Number(llmMonthlyTokenLimit.value) || 0),
+			rcaRequestTimeoutSeconds: Number(rcaRequestTimeoutSeconds.value),
+			rcaMaxOutputTokens: Number(rcaMaxOutputTokens.value),
+			validationTimeoutSeconds: Number(llmValidationTimeoutSeconds.value),
 			clearApiKey: true
 		}
 	}
@@ -546,7 +625,10 @@ const buildLLMRequest = (): TLLMConfigRequest => {
 		defaultModel: llmDefaultModel.value.trim(),
 		systemPrompt: llmSystemPrompt.value,
 		dailyTokenLimit: Math.max(0, Number(llmDailyTokenLimit.value) || 0),
-		monthlyTokenLimit: Math.max(0, Number(llmMonthlyTokenLimit.value) || 0)
+		monthlyTokenLimit: Math.max(0, Number(llmMonthlyTokenLimit.value) || 0),
+		rcaRequestTimeoutSeconds: Number(rcaRequestTimeoutSeconds.value),
+		rcaMaxOutputTokens: Number(rcaMaxOutputTokens.value),
+		validationTimeoutSeconds: Number(llmValidationTimeoutSeconds.value)
 	}
 	if (trimmedKey.length > 0) {
 		request.apiKey = trimmedKey
@@ -562,6 +644,9 @@ type TEngineOverrides = {
 	hellingerBias?: number
 	clusterFrequencyMs?: number
 	clusterPrompt?: string
+	requestTimeoutSeconds?: number
+	maxAlarmsPerRequest?: number
+	maxOutputTokens?: number
 }
 
 // Saves the engine settings; on a rejection notifies the user and returns false.
@@ -593,6 +678,30 @@ const saveConfiguration = async () => {
 	// server enforces the same rules; this just fails fast with a pointer.
 	if (llmSetupSaveBlockedReason.value) {
 		notify(llmSetupSaveBlockedReason.value, true)
+		return
+	}
+	if (llmValidationTimeoutError.value) {
+		notify('Fix the validation timeout on the LLM Setup tab before saving.', true)
+		return
+	}
+	if (rcaRequestTimeoutError.value || rcaMaxOutputTokensError.value) {
+		notify(
+			'Fix the highlighted LLM Root Cause Analysis request limits before saving.',
+			true
+		)
+		return
+	}
+	if (
+		isLlmEngine.value &&
+		(clusterIntervalError.value ||
+			clusterRequestTimeoutError.value ||
+			clusterMaxAlarmsError.value ||
+			clusterMaxOutputTokensError.value)
+	) {
+		notify(
+			'Fix the highlighted LLM-based clustering settings before saving.',
+			true
+		)
 		return
 	}
 	// Saving with the integration enabled means ALEC will start sending alarm
@@ -630,10 +739,11 @@ const saveConfiguration = async () => {
 	}
 	// LLM-based clustering carries its own settings (frequency + prompt).
 	if (isLlmEngine.value) {
-		overrides.clusterFrequencyMs = Number(
-			clusterFrequencyOption.value?.value ?? 300000
-		)
+		overrides.clusterFrequencyMs = Number(clusterIntervalSeconds.value) * 1000
 		overrides.clusterPrompt = clusterPrompt.value
+		overrides.requestTimeoutSeconds = Number(clusterRequestTimeoutSeconds.value)
+		overrides.maxAlarmsPerRequest = Number(clusterMaxAlarmsPerRequest.value)
+		overrides.maxOutputTokens = Number(clusterMaxOutputTokens.value)
 	}
 	// Moving to a non-LLM engine saves the engine FIRST: while the stored
 	// engine is "llm" the server refuses an LLM configuration that is cleared
@@ -668,6 +778,13 @@ const saveConfiguration = async () => {
 		llmDefaultModel.value = userStore.llmConfig?.defaultModel ?? ''
 		llmDailyTokenLimit.value = userStore.llmConfig?.dailyTokenLimit ?? 0
 		llmMonthlyTokenLimit.value = userStore.llmConfig?.monthlyTokenLimit ?? 0
+		rcaRequestTimeoutSeconds.value =
+			userStore.llmConfig?.rcaRequestTimeoutSeconds ??
+			CLUSTER_REQUEST_TIMEOUT.default
+		rcaMaxOutputTokens.value =
+			userStore.llmConfig?.rcaMaxOutputTokens ?? CLUSTER_MAX_OUTPUT_TOKENS.default
+		llmValidationTimeoutSeconds.value =
+			userStore.llmConfig?.validationTimeoutSeconds ?? VALIDATION_TIMEOUT_DEFAULT
 		if (userStore.llmConfig?.defaultSystemPrompt) {
 			llmDefaultSystemPrompt.value = userStore.llmConfig.defaultSystemPrompt
 		}
@@ -701,6 +818,9 @@ const saveConfiguration = async () => {
 
 	if (engineFirst || (await saveEngine(overrides, llmConfigLoaded.value))) {
 		notify('The settings were saved!', false)
+		// The saved limits restart the engine; refresh its status banner now
+		// rather than at the next poll.
+		userStore.getClusterStatus()
 	}
 }
 
@@ -884,18 +1004,109 @@ const handleReEvaluate = async () => {
 					situations are not modified.
 				</div>
 				<div class="llm-field-block">
-					<FeatherSelect
-						label="How often to re-cluster"
-						:options="CLUSTER_FREQUENCY_OPTIONS"
-						v-model="clusterFrequencyOption"
-						text-prop="label"
-						class="llm-frequency-select"
-						data-test="llm-cluster-frequency"
-					/>
+					<span class="llm-field-label">Re-cluster interval</span>
+					<div class="variables">
+						<FeatherInput
+							v-model="clusterIntervalSeconds"
+							type="number"
+							label="Interval (seconds)"
+							:min="CLUSTER_INTERVAL.min"
+							:max="CLUSTER_INTERVAL.max"
+							:error="clusterIntervalError"
+							data-test="llm-cluster-frequency"
+						/>
+					</div>
 					<div class="llm-prompt-help">
-						Each cycle sends the current alarms + topology to the LLM. More
-						frequent means fresher situations but more token usage (counts
-						against your LLM Setup budget).
+						How often ALEC sends the current alarms + topology to the LLM:
+						{{ CLUSTER_INTERVAL.min }} to {{ CLUSTER_INTERVAL.max }} seconds
+						(default {{ CLUSTER_INTERVAL.default }}). A shorter interval means
+						fresher situations but more token usage (counts against your LLM
+						Setup budget).
+					</div>
+					<div
+						v-if="clusterIntervalError"
+						class="llm-prompt-help"
+						role="alert"
+						data-test="llm-cluster-frequency-error"
+					>
+						<strong>Interval (seconds):</strong>
+						{{ clusterIntervalError }}
+					</div>
+				</div>
+				<div class="llm-field-block" data-test="llm-cluster-request-limits">
+					<span class="llm-field-label">Request limits</span>
+					<div class="llm-prompt-help">
+						The request timeout covers the whole answer: the model has to read
+						the alarms and finish its reply within it. If the log reports
+						clustering timeouts, raise the timeout or send fewer alarms per
+						request. When more alarms are active than the maximum, only the
+						most recent ones are clustered. Maximum output tokens caps the
+						length of the model's answer; an answer cut off at the cap is
+						discarded, so leave it at 0 (no limit) unless your provider
+						requires one.
+					</div>
+					<div class="variables">
+						<FeatherInput
+							v-model="clusterRequestTimeoutSeconds"
+							type="number"
+							label="Timeout (seconds)"
+							:min="CLUSTER_REQUEST_TIMEOUT.min"
+							:max="CLUSTER_REQUEST_TIMEOUT.max"
+							:error="clusterRequestTimeoutError"
+							data-test="llm-cluster-request-timeout"
+						/>
+						<FeatherInput
+							v-model="clusterMaxAlarmsPerRequest"
+							type="number"
+							label="Maximum alarms"
+							:min="CLUSTER_MAX_ALARMS.min"
+							:max="CLUSTER_MAX_ALARMS.max"
+							:error="clusterMaxAlarmsError"
+							data-test="llm-cluster-max-alarms"
+						/>
+						<FeatherInput
+							v-model="clusterMaxOutputTokens"
+							type="number"
+							label="Maximum output tokens"
+							:min="0"
+							:max="CLUSTER_MAX_OUTPUT_TOKENS.max"
+							:error="clusterMaxOutputTokensError"
+							data-test="llm-cluster-max-output-tokens"
+						/>
+					</div>
+					<div class="llm-prompt-help" data-test="llm-cluster-request-limits-range">
+						Timeout: {{ CLUSTER_REQUEST_TIMEOUT.min }} to
+						{{ CLUSTER_REQUEST_TIMEOUT.max }} seconds (default
+						{{ CLUSTER_REQUEST_TIMEOUT.default }}). Maximum alarms:
+						{{ CLUSTER_MAX_ALARMS.min }} to {{ CLUSTER_MAX_ALARMS.max }} (default
+						{{ CLUSTER_MAX_ALARMS.default }}). Maximum output tokens: 0 for no
+						limit (default), or {{ CLUSTER_MAX_OUTPUT_TOKENS.min }} to
+						{{ CLUSTER_MAX_OUTPUT_TOKENS.max }}.
+					</div>
+					<div
+						v-if="clusterRequestTimeoutError"
+						class="llm-prompt-help"
+						role="alert"
+						data-test="llm-cluster-request-timeout-error"
+					>
+						<strong>Timeout (seconds):</strong> {{ clusterRequestTimeoutError }}
+					</div>
+					<div
+						v-if="clusterMaxAlarmsError"
+						class="llm-prompt-help"
+						role="alert"
+						data-test="llm-cluster-max-alarms-error"
+					>
+						<strong>Maximum alarms:</strong> {{ clusterMaxAlarmsError }}
+					</div>
+					<div
+						v-if="clusterMaxOutputTokensError"
+						class="llm-prompt-help"
+						role="alert"
+						data-test="llm-cluster-max-output-tokens-error"
+					>
+						<strong>Maximum output tokens:</strong>
+						{{ clusterMaxOutputTokensError }}
 					</div>
 				</div>
 				<div class="llm-prompt-block" data-test="llm-cluster-prompt-block">
@@ -1099,6 +1310,59 @@ const handleReEvaluate = async () => {
 				Requires a validated LLM. Go to the <strong>LLM Setup</strong> tab, set
 				an endpoint, model and API key, and click
 				<strong>Validate key</strong> first.
+			</div>
+			<div class="llm-field-block" data-test="llm-rca-request-limits">
+				<span class="llm-field-label">Request limits</span>
+				<div class="llm-prompt-help">
+					The request timeout covers the whole answer for one situation. If an
+					analysis fails with a timeout, raise it or use a faster model.
+					Maximum output tokens caps the length of the model's answer; an
+					answer cut off at the cap fails, so leave it at 0 (no limit) unless
+					your provider requires one.
+				</div>
+				<div class="variables">
+					<FeatherInput
+						v-model="rcaRequestTimeoutSeconds"
+						type="number"
+						label="Timeout (seconds)"
+						:min="CLUSTER_REQUEST_TIMEOUT.min"
+						:max="CLUSTER_REQUEST_TIMEOUT.max"
+						:error="rcaRequestTimeoutError"
+						data-test="llm-rca-request-timeout"
+					/>
+					<FeatherInput
+						v-model="rcaMaxOutputTokens"
+						type="number"
+						label="Maximum output tokens"
+						:min="0"
+						:max="CLUSTER_MAX_OUTPUT_TOKENS.max"
+						:error="rcaMaxOutputTokensError"
+						data-test="llm-rca-max-output-tokens"
+					/>
+				</div>
+				<div class="llm-prompt-help" data-test="llm-rca-request-limits-range">
+					Timeout: {{ CLUSTER_REQUEST_TIMEOUT.min }} to
+					{{ CLUSTER_REQUEST_TIMEOUT.max }} seconds (default
+					{{ CLUSTER_REQUEST_TIMEOUT.default }}). Maximum output tokens: 0 for
+					no limit (default), or {{ CLUSTER_MAX_OUTPUT_TOKENS.min }} to
+					{{ CLUSTER_MAX_OUTPUT_TOKENS.max }}.
+				</div>
+				<div
+					v-if="rcaRequestTimeoutError"
+					class="llm-prompt-help"
+					role="alert"
+					data-test="llm-rca-request-timeout-error"
+				>
+					<strong>Timeout (seconds):</strong> {{ rcaRequestTimeoutError }}
+				</div>
+				<div
+					v-if="rcaMaxOutputTokensError"
+					class="llm-prompt-help"
+					role="alert"
+					data-test="llm-rca-max-output-tokens-error"
+				>
+					<strong>Maximum output tokens:</strong> {{ rcaMaxOutputTokensError }}
+				</div>
 			</div>
 			<div class="llm-prompt-block" data-test="llm-prompt-block">
 				<div class="llm-prompt-header">
@@ -1363,10 +1627,39 @@ const handleReEvaluate = async () => {
 					Remove LLM configuration
 				</FeatherButton>
 			</div>
+			<div class="llm-validation-timeout" data-test="llm-validation-timeout-block">
+				<div class="variables">
+					<FeatherInput
+						v-model="llmValidationTimeoutSeconds"
+						type="number"
+						label="Timeout (seconds)"
+						:min="CLUSTER_REQUEST_TIMEOUT.min"
+						:max="CLUSTER_REQUEST_TIMEOUT.max"
+						:error="llmValidationTimeoutError"
+						data-test="llm-validation-timeout"
+					/>
+				</div>
+				<div class="llm-prompt-help" data-test="llm-validation-timeout-range">
+					Validation timeout: how long <em>Validate key</em> waits for the
+					model's answer,
+					{{ CLUSTER_REQUEST_TIMEOUT.min }} to {{ CLUSTER_REQUEST_TIMEOUT.max }}
+					seconds (default {{ VALIDATION_TIMEOUT_DEFAULT }}). Raise it for a
+					slow or locally run model.
+				</div>
+				<div
+					v-if="llmValidationTimeoutError"
+					class="llm-prompt-help"
+					role="alert"
+					data-test="llm-validation-timeout-error"
+				>
+					<strong>Timeout (seconds):</strong>
+					{{ llmValidationTimeoutError }}
+				</div>
+			</div>
 			<div class="llm-validate-row">
 				<FeatherButton
 					secondary
-					:disabled="llmValidating || llmCannotValidate"
+					:disabled="llmValidating || llmCannotValidate || !!llmValidationTimeoutError"
 					data-test="llm-validate-btn"
 					@click="validateLlm"
 				>
@@ -1815,10 +2108,6 @@ const handleReEvaluate = async () => {
 	align-items: center;
 	gap: 14px;
 	flex-wrap: wrap;
-}
-
-.llm-frequency-select {
-	max-width: 280px;
 }
 
 // Editable combobox: free-text input + a suggestions dropdown toggle.

@@ -44,7 +44,8 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
  */
 @JsonDeserialize(builder = LlmConfigImpl.Builder.class)
 @JsonPropertyOrder({"enabled", "autoEvaluate", "baseUrl", "model", "systemPrompt",
-        "dailyTokenLimit", "monthlyTokenLimit", "apiKey", "clearApiKey"})
+        "dailyTokenLimit", "monthlyTokenLimit", "rcaRequestTimeoutSeconds", "rcaMaxOutputTokens",
+        "validationTimeoutSeconds", "apiKey", "clearApiKey"})
 public interface LlmConfig {
     boolean isEnabled();
 
@@ -106,6 +107,23 @@ public interface LlmConfig {
      * features. 0 means no limit. Counterpart to {@link #getDailyTokenLimit()}.
      */
     long getMonthlyTokenLimit();
+
+    /**
+     * Seconds to wait for a whole root cause analysis answer. Null means not
+     * provided: the stored value, or the default, is kept.
+     */
+    Integer getRcaRequestTimeoutSeconds();
+
+    /**
+     * Output token limit sent with a root cause analysis request. 0 sends none;
+     * null means not provided.
+     */
+    Integer getRcaMaxOutputTokens();
+
+    /**
+     * Seconds "Validate key" waits for the LLM's answer; null means not provided.
+     */
+    Integer getValidationTimeoutSeconds();
 
     String getApiKey();
 

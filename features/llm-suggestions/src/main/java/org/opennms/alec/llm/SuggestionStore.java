@@ -70,6 +70,10 @@ public class SuggestionStore {
     }
 
     public void putPending(String situationId, long requestedAt, String model) {
+        putPending(situationId, requestedAt, model, 1);
+    }
+
+    public void putPending(String situationId, long requestedAt, String model, int attempts) {
         SuggestionRecord record = SuggestionRecord.newBuilder()
                 .situationId(situationId)
                 .status(SuggestionRecord.STATUS_PENDING)
@@ -77,6 +81,7 @@ public class SuggestionStore {
                 .resolutions(Collections.emptyList())
                 .requestedAt(requestedAt)
                 .model(model)
+                .attempts(attempts)
                 .build();
         write(situationId, record);
     }
@@ -97,6 +102,11 @@ public class SuggestionStore {
 
     public void putFailed(String situationId, long requestedAt, long completedAt,
                           String model, String error) {
+        putFailed(situationId, requestedAt, completedAt, model, error, 1);
+    }
+
+    public void putFailed(String situationId, long requestedAt, long completedAt,
+                          String model, String error, int attempts) {
         SuggestionRecord record = SuggestionRecord.newBuilder()
                 .situationId(situationId)
                 .status(SuggestionRecord.STATUS_FAILED)
@@ -106,6 +116,7 @@ public class SuggestionStore {
                 .completedAt(completedAt)
                 .model(model)
                 .error(error)
+                .attempts(attempts)
                 .build();
         write(situationId, record);
     }

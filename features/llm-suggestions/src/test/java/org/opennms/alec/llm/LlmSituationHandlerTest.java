@@ -34,9 +34,11 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -77,7 +79,7 @@ public class LlmSituationHandlerTest {
     @Test
     public void nullSituationIsANoOp() {
         handler.onSituation(null);
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
     }
 
     @Test
@@ -89,7 +91,7 @@ public class LlmSituationHandlerTest {
         // The UUID-shaped reduction key (getId) is stable from the moment the
         // situation is created.
         writeConfig(true, "sk-ant-key");
-        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any()))
+        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt()))
                 .thenReturn(new CompletableFuture<>());
 
         Situation s = mock(Situation.class);
@@ -108,7 +110,7 @@ public class LlmSituationHandlerTest {
     @Test
     public void skipsWhenNoConfigPersisted() {
         handler.onSituation(stubSituation(1L));
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
         assertThat(store.get(stubKey(1L)).isPresent(), is(false));
     }
 
@@ -116,7 +118,7 @@ public class LlmSituationHandlerTest {
     public void skipsWhenConfigDisabledEvenWithApiKey() {
         writeConfig(false, "sk-ant-key");
         handler.onSituation(stubSituation(1L));
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
         // Disabled = clean off-switch. We don't even leave a 'pending' breadcrumb.
         assertFalse(store.get(stubKey(1L)).isPresent());
     }
@@ -125,7 +127,7 @@ public class LlmSituationHandlerTest {
     public void skipsWhenConfigEnabledButApiKeyMissing() {
         writeConfig(true, "");
         handler.onSituation(stubSituation(1L));
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
     }
 
     // --- existing-record gates ---
@@ -135,7 +137,7 @@ public class LlmSituationHandlerTest {
         writeConfig(true, "sk-ant-key");
         store.putPending(stubKey(1L), 500L, LlmConfigReader.DEFAULT_MODEL);
         handler.onSituation(stubSituation(1L));
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
     }
 
     @Test
@@ -146,12 +148,12 @@ public class LlmSituationHandlerTest {
         writeConfig(true, "sk-ant-key");
         store.putPending(stubKey(1L), 500L, LlmConfigReader.DEFAULT_MODEL);
         mockNow = 500L + LlmSituationHandler.PENDING_STALE_MS + 1;
-        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any()))
+        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt()))
                 .thenReturn(new CompletableFuture<>()); // new call in flight
 
         handler.onSituation(stubSituation(1L));
 
-        verify(service).requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any());
+        verify(service).requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt());
         // A fresh pending record replaces the stale one.
         SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
         assertThat(r.getStatus(), equalTo(SuggestionRecord.STATUS_PENDING));
@@ -164,7 +166,116 @@ public class LlmSituationHandlerTest {
         store.putPending(stubKey(1L), 500L, LlmConfigReader.DEFAULT_MODEL);
         mockNow = 500L + LlmSituationHandler.PENDING_STALE_MS; // age == threshold: not yet stale
         handler.onSituation(stubSituation(1L));
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+    }
+
+    @Test
+    public void queuedCallIsNotStaleUntilTwiceTheRequestTimeoutHasPassed() {
+        kv.put(LlmConfigReader.CONFIG_KEY, "{\"enabled\":true,\"autoEvaluate\":true,"
+                + "\"apiKey\":\"sk-ant-key\",\"rcaRequestTimeoutSeconds\":900}", LlmConfigReader.CONFIG_CONTEXT);
+        store.putPending(stubKey(1L), 500L, LlmConfigReader.DEFAULT_MODEL);
+        when(service.requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt()))
+                .thenReturn(new CompletableFuture<>());
+
+        // Queued for one timeout, then running for most of another.
+        mockNow = 500L + 1_800_000L;
+        handler.onSituation(stubSituation(1L));
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        mockNow = 500L + 1_860_001L;
+        handler.onSituation(stubSituation(1L));
+        verify(service).requestSuggestions(any(), any(), any(), any(), any(), eq(900), anyInt());
+    }
+
+    @Test
+    public void failedAnalysisIsRetriedAfterABackoffAndOnlyThreeTimes() {
+        writeConfig(true, "sk-ant-key");
+        CompletableFuture<Suggestions> failing = new CompletableFuture<>();
+        failing.completeExceptionally(new LlmApiException("boom"));
+        when(service.requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt()))
+                .thenReturn(failing);
+        Situation situation = stubSituation(1L);
+
+        mockNow = 1_000L;
+        handler.onSituation(situation); // attempt 1 fails
+        SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
+        assertThat(r.getAttempts(), equalTo(1));
+        assertThat(r.getError(), equalTo("boom"));
+
+        mockNow += LlmSituationHandler.RETRY_BACKOFF_MS - 1;
+        handler.onSituation(situation); // too soon
+        verify(service, times(1)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        mockNow += 1;
+        handler.onSituation(situation); // attempt 2 fails
+        verify(service, times(2)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        mockNow += 2 * LlmSituationHandler.RETRY_BACKOFF_MS - 1;
+        handler.onSituation(situation); // backoff doubled
+        verify(service, times(2)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        mockNow += 1;
+        handler.onSituation(situation); // attempt 3 fails: the last automatic one
+        r = store.get(stubKey(1L)).orElseThrow();
+        assertThat(r.getAttempts(), equalTo(3));
+        assertThat(r.getError(), equalTo("boom" + LlmSituationHandler.RETRIES_STOPPED));
+
+        mockNow += 24 * 3_600_000L;
+        handler.onSituation(situation);
+        verify(service, times(3)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+
+        handler.forceReanalyze(situation); // Re-evaluate starts the count again
+        verify(service, times(4)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+        assertThat(store.get(stubKey(1L)).orElseThrow().getAttempts(), equalTo(1));
+    }
+
+    @Test
+    public void refusedRequestDoesNotUseUpAnAttempt() {
+        writeConfig(true, "sk-ant-key");
+        CompletableFuture<Suggestions> refused = new CompletableFuture<>();
+        refused.completeExceptionally(LlmApiException.refused("Too many in-flight LLM requests; dropping"));
+        when(service.requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt()))
+                .thenReturn(refused);
+        Situation situation = stubSituation(1L);
+
+        for (int i = 1; i <= 5; i++) {
+            mockNow += LlmSituationHandler.RETRY_BACKOFF_MS;
+            handler.onSituation(situation);
+            verify(service, times(i)).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+            SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
+            assertThat(r.getAttempts(), equalTo(0));
+            assertThat(r.getError(), equalTo("Too many in-flight LLM requests; dropping"));
+        }
+    }
+
+    @Test
+    public void stalePendingRecordOnItsLastAttemptIsMarkedFailed() {
+        writeConfig(true, "sk-ant-key");
+        store.putPending(stubKey(1L), 500L, LlmConfigReader.DEFAULT_MODEL, LlmSituationHandler.MAX_AUTO_ATTEMPTS);
+        mockNow = 500L + LlmSituationHandler.PENDING_STALE_MS + 1;
+
+        handler.onSituation(stubSituation(1L));
+
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
+        SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
+        assertThat(r.getStatus(), equalTo(SuggestionRecord.STATUS_FAILED));
+        assertThat(r.getError(), equalTo("The analysis did not finish." + LlmSituationHandler.RETRIES_STOPPED));
+        assertThat(r.getAttempts(), equalTo(LlmSituationHandler.MAX_AUTO_ATTEMPTS));
+    }
+
+    @Test
+    public void tokensBilledForACutOffAnswerCountTowardsTheBudget() {
+        writeConfig(true, "sk-ant-key");
+        mockNow = System.currentTimeMillis();
+        CompletableFuture<Suggestions> cutOff = new CompletableFuture<>();
+        cutOff.completeExceptionally(new LlmApiException("cut off")
+                .withUsage(new Suggestions.TokenUsage(1200L, 4096L, 0L, 0L)));
+        when(service.requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt()))
+                .thenReturn(cutOff);
+
+        handler.onSituation(stubSituation(1L));
+
+        assertThat(usageStore.tokensUsedSince(mockNow - 1), equalTo(5296L));
     }
 
     @Test
@@ -173,23 +284,25 @@ public class LlmSituationHandlerTest {
         store.putReady(stubKey(1L), 500L, 600L, LlmConfigReader.DEFAULT_MODEL,
                 Arrays.asList("c"), Arrays.asList("r"));
         handler.onSituation(stubSituation(1L));
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
     }
 
     @Test
     public void retriesWhenExistingRecordIsFailed() {
         writeConfig(true, "sk-ant-key");
         store.putFailed(stubKey(1L), 500L, 600L, LlmConfigReader.DEFAULT_MODEL, "old error");
-        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any()))
+        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt()))
                 .thenReturn(new CompletableFuture<>()); // pending, never completes
+        mockNow = 600L + LlmSituationHandler.RETRY_BACKOFF_MS; // past the retry backoff
 
         handler.onSituation(stubSituation(1L));
 
-        verify(service).requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any());
+        verify(service).requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt());
         // Pending record overwrites the previous failed one.
         SuggestionRecord r = store.get(stubKey(1L)).orElseThrow();
         assertThat(r.getStatus(), equalTo(SuggestionRecord.STATUS_PENDING));
-        assertThat(r.getRequestedAt(), equalTo(1_000L));
+        assertThat(r.getRequestedAt(), equalTo(mockNow));
+        assertThat(r.getAttempts(), equalTo(2));
     }
 
     // --- happy path: pending -> ready ---
@@ -198,7 +311,7 @@ public class LlmSituationHandlerTest {
     public void writesPendingSynchronouslyAndThenReadyWhenServiceCompletes() {
         writeConfig(true, "sk-ant-key");
         CompletableFuture<Suggestions> future = new CompletableFuture<>();
-        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any())).thenReturn(future);
+        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt())).thenReturn(future);
 
         // Step 1: pending appears immediately, before the future resolves.
         handler.onSituation(stubSituation(1L));
@@ -229,7 +342,7 @@ public class LlmSituationHandlerTest {
     public void writesFailedWhenServiceFutureCompletesExceptionally() {
         writeConfig(true, "sk-ant-key");
         CompletableFuture<Suggestions> future = new CompletableFuture<>();
-        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any())).thenReturn(future);
+        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt())).thenReturn(future);
 
         handler.onSituation(stubSituation(1L));
         mockNow = 1_500L;
@@ -250,7 +363,7 @@ public class LlmSituationHandlerTest {
         // though everything else (enabled + key) is in place.
         writeConfigWithAutoEval(true, "sk-ant-key", false);
         handler.onSituation(stubSituation(1L));
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
         assertThat("no record written when auto-eval is off",
                 store.get(stubKey(1L)).isPresent(), is(false));
     }
@@ -261,12 +374,12 @@ public class LlmSituationHandlerTest {
         // that's the whole point of having the manual fallback.
         writeConfigWithAutoEval(true, "sk-ant-key", false);
         CompletableFuture<Suggestions> future = new CompletableFuture<>();
-        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any())).thenReturn(future);
+        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt())).thenReturn(future);
 
         Situation s = stubSituation(7L);
         handler.forceReanalyze(s);
 
-        verify(service).requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any());
+        verify(service).requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt());
         assertThat(store.get(stubKey(7L)).orElseThrow().getStatus(),
                 equalTo(SuggestionRecord.STATUS_PENDING));
     }
@@ -278,7 +391,7 @@ public class LlmSituationHandlerTest {
         // method is a defense in depth.
         writeConfig(false, "sk-ant-key");
         handler.forceReanalyze(stubSituation(1L));
-        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any());
+        verify(service, never()).requestSuggestions(any(), any(), any(), any(), any(), anyInt(), anyInt());
     }
 
     // --- usage recording on completion ---
@@ -287,7 +400,7 @@ public class LlmSituationHandlerTest {
     public void recordsSuccessUsageRowOnReady() {
         writeConfig(true, "sk-ant-key");
         CompletableFuture<Suggestions> future = new CompletableFuture<>();
-        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any())).thenReturn(future);
+        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt())).thenReturn(future);
 
         // Use real wall-clock for usage recording — UsageStore.aggregate filters
         // by ts vs System.currentTimeMillis(), so a 1970-era mockNow would fall
@@ -313,7 +426,7 @@ public class LlmSituationHandlerTest {
     public void recordsFailureUsageRowWithZeroTokens() {
         writeConfig(true, "sk-ant-key");
         CompletableFuture<Suggestions> future = new CompletableFuture<>();
-        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any())).thenReturn(future);
+        when(service.requestSuggestions(any(), eq("sk-ant-key"), any(), any(), any(), anyInt(), anyInt())).thenReturn(future);
 
         mockNow = System.currentTimeMillis();
         handler.onSituation(stubSituation(2L));

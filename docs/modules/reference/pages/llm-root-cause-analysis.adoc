@@ -41,6 +41,8 @@ API key:: The credential used to authenticate to the endpoint. The key is write-
 
 Use the *Validate key* button to confirm that the endpoint, model, and key all work and that the model supports function calling.
 A successful validation is recorded on the OpenNMS server for that exact endpoint, model, and key; the LLM features can be enabled only against a validated setup.
+The check waits for the model's answer for the *Validation timeout* (10 to 900 seconds, default 30); raise it if a slow or locally run model fails validation with a timeout.
+If OpenNMS is behind a reverse proxy, the proxy's own read timeout must be at least as long.
 Changing any of the three requires validating again.
 
 Token budget:: Optional *Daily* and *Monthly token limit* values (`0` = no limit) that cap the tokens ALEC may spend across both LLM features. When a limit is reached, ALEC stops sending requests and shows a warning on the main page until the UTC day or month rolls over.
@@ -53,9 +55,13 @@ Below the fields, a *Last 30 days* summary shows total tokens and a per-call bre
 . Choose automatic or on-demand evaluation and, optionally, edit the system prompt.
 . Click *Save Changes*.
 
-Automatically AI Evaluate new situations:: When enabled (the default), every new situation is analyzed automatically. When disabled, situations are not analyzed until you click *Re-evaluate* on the situation's *AI Suggestions* tab.
+Automatically AI Evaluate new situations:: When enabled (the default), every new situation is analyzed automatically. When disabled, situations are not analyzed until you click *Re-evaluate* on the situation's *AI Suggestions* tab. An automatic analysis that fails is retried when the situation is next updated, after a wait of one minute and then two, and at most three times in total; after that, use *Re-evaluate*.
 
 System prompt:: The instructions sent to the model for every analysis. Customize it to add site-specific context such as your topology, naming conventions, escalation policy, or the vendors you use. A *Reset to default* control restores the built-in prompt; clearing the field also falls back to the default. The situation's alarms are appended automatically — do not paste alarm data into this field.
+
+Request limits: Timeout (seconds):: How long, in seconds, ALEC waits for the whole answer to one analysis (10 to 900, default 120). A locally run or reasoning model can need well over the previous fixed 30 seconds. An analysis that exceeds it fails with a message naming this setting, and *Re-evaluate* retries it.
+
+Request limits: Maximum output tokens:: The limit on the length of the model's answer, sent as `max_tokens` (0 for no limit, or 256 to 200000; default 0). An answer cut off at the limit fails, so set one only when your provider requires it or to bound cost.
 
 == Choose a provider
 

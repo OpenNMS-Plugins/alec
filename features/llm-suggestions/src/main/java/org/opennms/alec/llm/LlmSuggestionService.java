@@ -60,12 +60,16 @@ public interface LlmSuggestionService {
      * @param systemPrompt the system prompt that frames the analysis. A blank or
      *                  null value falls back to the built-in default
      *                  ({@link LlmSuggestionServiceImpl#DEFAULT_SYSTEM_PROMPT}).
+     * @param requestTimeoutSeconds how long to wait for the whole answer
+     * @param maxOutputTokens the output token limit sent as {@code max_tokens};
+     *                  0 sends none, leaving the model's own limit
      * @return future completing with the suggestions, or completing
      *         exceptionally on any failure
      */
     CompletableFuture<Suggestions> requestSuggestions(Situation situation, String apiKey,
                                                       String baseUrl, String model,
-                                                      String systemPrompt);
+                                                      String systemPrompt,
+                                                      int requestTimeoutSeconds, int maxOutputTokens);
 
     /**
      * Synchronously probe the configured endpoint with a minimal request to
@@ -77,6 +81,14 @@ public interface LlmSuggestionService {
      * @param apiKey  provider API key, sent as a Bearer token
      * @param baseUrl OpenAI-compatible API base URL
      * @param model   model identifier to probe
+     * @param timeoutSeconds how long to wait for the whole answer
      */
-    ValidationResult validate(String apiKey, String baseUrl, String model);
+    ValidationResult validate(String apiKey, String baseUrl, String model, int timeoutSeconds);
+
+    /** {@link #validate(String, String, String, int)} with the default timeout. */
+    default ValidationResult validate(String apiKey, String baseUrl, String model) {
+        return validate(apiKey, baseUrl, model, DEFAULT_VALIDATION_TIMEOUT_SECONDS);
+    }
+
+    int DEFAULT_VALIDATION_TIMEOUT_SECONDS = 30;
 }

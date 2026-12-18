@@ -29,6 +29,7 @@
 package org.opennms.alec.engine.llm;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -45,6 +46,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -67,6 +71,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import edu.uci.ics.jung.graph.Graph;
 import edu.uci.ics.jung.graph.util.Pair;
+import okhttp3.Call;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -87,11 +92,9 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     static final String USAGE_CONTEXT = "ALEC_LLM_USAGE";
     static final String CLUSTER_USAGE_MARKER = "llm-clustering";
     static final String TOOL_NAME = "group_alarms";
-    static final int MAX_TOKENS = 4096;
-    // Upper bound on alarms serialized into a single clustering request. Beyond
-    // this, the prompt risks exceeding the model's context window (a guaranteed
-    // rejection = no clustering); we cluster the most-recent MAX_ALARMS instead.
-    static final int MAX_ALARMS = 200;
+    static final int CONNECT_TIMEOUT_SECONDS = 5;
+    static final int WRITE_TIMEOUT_SECONDS = 30;
+    private static final long TIMEOUT_TOLERANCE_MS = 1000;
     // The budget check caches its day/month totals and only re-scans the usage
     // store this often (or on a UTC period rollover). Without this, a full KV
     // scan on every tick — at the 1-minute frequency the UI offers — would be
@@ -127,6 +130,16 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     private final ObjectMapper objectMapper;
     private final String clusterPrompt;
     private final OkHttpClient httpClient;
+    // The response is not streamed, so nothing is read until the model has
+    // finished generating: the read timeout bounds the whole request.
+    private final int requestTimeoutSeconds;
+    // Upper bound on alarms serialized into a single clustering request. Beyond
+    // this, the prompt risks exceeding the model's context window (a guaranteed
+    // rejection = no clustering) or the request timeout; the most recent
+    // maxAlarmsPerRequest alarms are clustered instead.
+    private final int maxAlarmsPerRequest;
+    // Sent as max_tokens; 0 sends none, leaving the model's own output limit.
+    private final int maxOutputTokens;
 
     // The LLM call is made off the engine tick thread so it never blocks under
     // the graph lock. Each tick fires at most one request (requestInFlight) and
@@ -138,6 +151,32 @@ public class LlmClusterEngine extends AbstractClusterEngine {
         return t;
     });
     private final AtomicBoolean requestInFlight = new AtomicBoolean(false);
+    // The call currently on the wire, so a destroyed engine can abort it instead
+    // of holding the LLM server until the timeout.
+    private volatile Call currentCall;
+    private volatile boolean destroyed = false;
+    // OkHttp's read timeout restarts with every byte received, so a server or
+    // proxy that trickles data could hold a request open indefinitely. This
+    // cancels the call once the configured timeout has passed in total.
+    private final ScheduledExecutorService deadlineExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "llm-cluster-deadline");
+        t.setDaemon(true);
+        return t;
+    });
+    private volatile long requestDeadlineMs;
+
+    // Bookkeeping behind getStatus(). Written on the tick thread (alarm counts,
+    // request start) and the HTTP thread (outcome); guarded by statusLock.
+    private final Object statusLock = new Object();
+    private long lastRequestStartedAt = 0L;
+    private long lastRequestDurationMs = 0L;
+    private LlmClusterStatus.Outcome lastOutcome = LlmClusterStatus.Outcome.NONE;
+    private String lastError = null;
+    private long lastSuccessAt = 0L;
+    private int consecutiveFailures = 0;
+    private int activeAlarms = 0;
+    private int alarmsInLastRequest = 0;
+    private int alarmsOmitted = 0;
     private volatile List<List<String>> latestGroups = List.of();
 
     // How often a NEW clustering request is issued — the user-configured cluster
@@ -147,6 +186,18 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     private volatile long clusterRequestIntervalMs = RECONCILE_INTERVAL_MS;
     // Wall-clock of the last dispatched request; 0 so the first tick issues one.
     private volatile long lastRequestAtMs = 0L;
+    // After a failed request the next one waits, longer with each failure in a
+    // row: a request that keeps timing out would otherwise be re-sent as soon
+    // as it ended, and a timeout records no tokens for the budget to stop it.
+    static final long FAILURE_BACKOFF_MS = 60_000L;
+    static final long MAX_FAILURE_BACKOFF_MS = 15 * 60_000L;
+    // Time the next request must leave after the last one was dispatched; 0
+    // when the last request succeeded.
+    private volatile long failureWaitMs = 0L;
+    /** The part of {@link #failureWaitMs} that follows the failed request; guarded by statusLock. */
+    private long retryWaitMs = 0L;
+    // Called once when the engine stops.
+    private volatile Runnable onDestroyed;
     // The LLM config read at the start of the current tick (on the tick thread),
     // reused by cluster() so the config KV store is not read twice per tick.
     private volatile LlmConfig tickConfig;
@@ -166,16 +217,58 @@ public class LlmClusterEngine extends AbstractClusterEngine {
 
     LlmClusterEngine(MetricRegistry metrics, KeyValueStore<String> kvStore,
                      ObjectMapper objectMapper, String clusterPrompt) {
+        this(metrics, kvStore, objectMapper, clusterPrompt,
+                LlmEngineFactory.DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                LlmEngineFactory.DEFAULT_MAX_ALARMS_PER_REQUEST,
+                LlmEngineFactory.DEFAULT_MAX_OUTPUT_TOKENS);
+    }
+
+    LlmClusterEngine(MetricRegistry metrics, KeyValueStore<String> kvStore,
+                     ObjectMapper objectMapper, String clusterPrompt,
+                     int requestTimeoutSeconds, int maxAlarmsPerRequest, int maxOutputTokens) {
         super(metrics);
         this.kvStore = kvStore;
         this.objectMapper = objectMapper;
         this.clusterPrompt = (clusterPrompt == null || clusterPrompt.trim().isEmpty())
                 ? DEFAULT_CLUSTER_PROMPT : clusterPrompt;
+        this.requestTimeoutSeconds = LlmEngineFactory.clampRequestTimeoutSeconds(requestTimeoutSeconds);
+        this.maxAlarmsPerRequest = LlmEngineFactory.clampMaxAlarmsPerRequest(maxAlarmsPerRequest);
+        this.maxOutputTokens = LlmEngineFactory.clampMaxOutputTokens(maxOutputTokens);
+        this.requestDeadlineMs = TimeUnit.SECONDS.toMillis(this.requestTimeoutSeconds);
         this.httpClient = new OkHttpClient.Builder()
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .writeTimeout(30, TimeUnit.SECONDS)
+                .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(this.requestTimeoutSeconds, TimeUnit.SECONDS)
+                .writeTimeout(WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                // A clustering request is long and billed; never re-send it
+                // silently after a connection failure.
+                .retryOnConnectionFailure(false)
                 .build();
+    }
+
+    // Visible for testing: shortens the whole-request deadline below the
+    // configurable minimum.
+    void setRequestDeadlineMs(long requestDeadlineMs) {
+        this.requestDeadlineMs = requestDeadlineMs;
+    }
+
+    boolean isDestroyed() {
+        return destroyed;
+    }
+
+    List<List<String>> getLatestGroups() {
+        return latestGroups;
+    }
+
+    int getRequestTimeoutSeconds() {
+        return requestTimeoutSeconds;
+    }
+
+    int getMaxAlarmsPerRequest() {
+        return maxAlarmsPerRequest;
+    }
+
+    int getMaxOutputTokens() {
+        return maxOutputTokens;
     }
 
     /**
@@ -227,8 +320,20 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     @Override
     public List<Cluster<AlarmInSpaceTime>> cluster(long timestampInMillis, Graph<CEVertex, CEEdge> g) {
         Map<String, AlarmInSpaceTime> alarmsById = collectAlarms(g);
+        synchronized (statusLock) {
+            activeAlarms = alarmsById.size();
+        }
         if (alarmsById.size() < 2) {
             LOG.debug("{}: fewer than 2 alarms in graph — skipping LLM clustering", timestampInMillis);
+            // Nothing left to cluster, so an earlier failure or omission no
+            // longer needs attention.
+            synchronized (statusLock) {
+                alarmsOmitted = 0;
+                alarmsInLastRequest = 0;
+                lastOutcome = LlmClusterStatus.Outcome.NONE;
+                lastError = null;
+                consecutiveFailures = 0;
+            }
             return null;
         }
 
@@ -262,30 +367,33 @@ public class LlmClusterEngine extends AbstractClusterEngine {
      * request is already in flight, submit the HTTP call to the background
      * executor. On success the parsed grouping replaces {@link #latestGroups}.
      */
-    private void maybeStartClusteringRequest(long timestampInMillis,
-                                             Map<String, AlarmInSpaceTime> alarmsById,
-                                             Graph<CEVertex, CEEdge> g, LlmConfig config) {
+    void maybeStartClusteringRequest(long timestampInMillis,
+                                     Map<String, AlarmInSpaceTime> alarmsById,
+                                     Graph<CEVertex, CEEdge> g, LlmConfig config) {
+        if (destroyed) {
+            return; // a tick that was already running when the engine was stopped
+        }
         if (budgetBlocked) {
             return; // token budget spent — keep re-resolving the existing grouping, issue no request
         }
         if (timestampInMillis - lastRequestAtMs < clusterRequestIntervalMs) {
             return; // a request was issued within the configured frequency; not due yet
         }
+        if (timestampInMillis - lastRequestAtMs < failureWaitMs) {
+            return; // the last request failed; waiting before the next one
+        }
         if (!requestInFlight.compareAndSet(false, true)) {
             return; // previous request still running; don't pile up
         }
         // Bound the request so a high-alarm site doesn't produce a prompt that
         // overflows the model's context window (which would be rejected outright).
-        Map<String, AlarmInSpaceTime> selected = alarmsById;
-        if (alarmsById.size() > MAX_ALARMS) {
-            LOG.warn("LLM clustering: {} active alarms exceed the per-request cap of {}; "
-                    + "clustering the {} most recent this tick", alarmsById.size(), MAX_ALARMS, MAX_ALARMS);
-            selected = alarmsById.values().stream()
-                    .sorted(Comparator.comparingLong(AlarmInSpaceTime::getAlarmTime).reversed())
-                    .limit(MAX_ALARMS)
-                    .collect(Collectors.toMap(a -> a.getAlarm().getId(), a -> a,
-                            (x, y) -> x, LinkedHashMap::new));
+        if (alarmsById.size() > maxAlarmsPerRequest) {
+            LOG.warn("LLM clustering: {} active alarms exceed the per-request cap of {}; clustering "
+                    + "the {} most recent and leaving {} out of this request",
+                    alarmsById.size(), maxAlarmsPerRequest, maxAlarmsPerRequest,
+                    alarmsById.size() - maxAlarmsPerRequest);
         }
+        Map<String, AlarmInSpaceTime> selected = selectAlarmsForRequest(alarmsById, maxAlarmsPerRequest);
 
         final String body;
         final String url;
@@ -303,7 +411,16 @@ public class LlmClusterEngine extends AbstractClusterEngine {
         lastRequestAtMs = timestampInMillis;
         final String apiKey = config.apiKey;
         final String model = config.model;
-        httpExecutor.submit(() -> {
+        final int alarmsInRequest = selected.size();
+        final long startedAt = System.currentTimeMillis();
+        synchronized (statusLock) {
+            lastRequestStartedAt = startedAt;
+            alarmsInLastRequest = alarmsInRequest;
+            alarmsOmitted = alarmsById.size() - alarmsInRequest;
+        }
+        final AtomicBoolean deadlineHit = new AtomicBoolean(false);
+        final Runnable task = () -> {
+            ScheduledFuture<?> deadline = null;
             try {
                 Request request = new Request.Builder()
                         .url(url)
@@ -312,25 +429,189 @@ public class LlmClusterEngine extends AbstractClusterEngine {
                         .header("X-Title", "OpenNMS ALEC")
                         .post(RequestBody.create(JSON, body))
                         .build();
-                try (Response response = httpClient.newCall(request).execute()) {
+                final Call call = httpClient.newCall(request);
+                currentCall = call;
+                if (destroyed) {
+                    return; // stopped between dispatch and here; onDestroy saw no call to cancel
+                }
+                deadline = deadlineExecutor.schedule(() -> {
+                    deadlineHit.set(true);
+                    call.cancel();
+                }, requestDeadlineMs, TimeUnit.MILLISECONDS);
+                try (Response response = call.execute()) {
                     ResponseBody respBody = response.body();
                     String text = respBody == null ? "" : respBody.string();
                     if (!response.isSuccessful()) {
-                        LOG.warn("LLM clustering API returned HTTP {}: {}", response.code(),
-                                truncate(text, 300));
+                        int failures = recordOutcome(LlmClusterStatus.Outcome.HTTP_ERROR,
+                                "HTTP " + response.code(), System.currentTimeMillis() - startedAt);
+                        LOG.warn("LLM clustering API returned HTTP {} ({} failed request(s) in a row): {}",
+                                response.code(), failures, truncate(text, 300));
                         return;
                     }
                     recordUsage(text, model, timestampInMillis);
+                    if (isTruncated(text, objectMapper)) {
+                        // A cut-off answer is incomplete JSON, or a complete-looking
+                        // but partial grouping; neither may replace the current one.
+                        int failures = recordOutcome(LlmClusterStatus.Outcome.TRUNCATED,
+                                "answer cut off at the output token limit",
+                                System.currentTimeMillis() - startedAt);
+                        LOG.warn("{} ({} failed request(s) in a row)",
+                                truncatedMessage(alarmsInRequest, maxOutputTokens), failures);
+                        return;
+                    }
                     latestGroups = parseGroups(text, objectMapper);
+                    long durationMs = System.currentTimeMillis() - startedAt;
+                    recordOutcome(LlmClusterStatus.Outcome.SUCCESS, null, durationMs);
+                    warnIfSlow(durationMs, alarmsInRequest);
                 }
             } catch (IOException e) {
-                LOG.warn("LLM clustering call failed: {}", e.getMessage());
-            } catch (Exception e) {
+                if (destroyed) {
+                    LOG.debug("LLM clustering request abandoned: the engine was stopped");
+                    return;
+                }
+                long elapsedMs = System.currentTimeMillis() - startedAt;
+                // A SocketTimeoutException is also what a connect or write
+                // timeout throws, after seconds rather than the request
+                // timeout; only the latter is fixed by the request limits.
+                boolean answerTimedOut = deadlineHit.get() || (e instanceof SocketTimeoutException
+                        && elapsedMs >= requestDeadlineMs - TIMEOUT_TOLERANCE_MS);
+                if (answerTimedOut) {
+                    int failures = recordOutcome(LlmClusterStatus.Outcome.TIMEOUT, "timeout", elapsedMs);
+                    LOG.warn("{} ({} failed request(s) in a row)",
+                            timeoutMessage(alarmsInRequest, requestTimeoutSeconds), failures);
+                    return;
+                }
+                String reason = e instanceof SocketTimeoutException
+                        ? "could not reach the LLM endpoint (" + e.getMessage() + ")"
+                        : String.valueOf(e.getMessage());
+                int failures = recordOutcome(LlmClusterStatus.Outcome.ERROR, reason, elapsedMs);
+                LOG.warn("LLM clustering call failed ({} failed request(s) in a row): {}", failures, reason);
+            } catch (Throwable e) {
+                recordOutcome(LlmClusterStatus.Outcome.ERROR, "unexpected error, see the log",
+                        System.currentTimeMillis() - startedAt);
                 LOG.error("Unexpected error during LLM clustering", e);
             } finally {
+                if (deadline != null) {
+                    deadline.cancel(false);
+                }
+                currentCall = null;
                 requestInFlight.set(false);
             }
-        });
+        };
+        try {
+            httpExecutor.execute(task);
+        } catch (RejectedExecutionException e) {
+            // The engine was stopped while this tick was running.
+            requestInFlight.set(false);
+        }
+    }
+
+    static Map<String, AlarmInSpaceTime> selectAlarmsForRequest(Map<String, AlarmInSpaceTime> alarmsById,
+                                                                int maxAlarms) {
+        if (alarmsById.size() <= maxAlarms) {
+            return alarmsById;
+        }
+        return alarmsById.values().stream()
+                .sorted(Comparator.comparingLong(AlarmInSpaceTime::getAlarmTime).reversed())
+                .limit(maxAlarms)
+                .collect(Collectors.toMap(a -> a.getAlarm().getId(), a -> a,
+                        (x, y) -> x, LinkedHashMap::new));
+    }
+
+    /**
+     * Record how a request ended.
+     *
+     * @return the number of failed requests in a row, 0 after a success
+     */
+    int recordOutcome(LlmClusterStatus.Outcome outcome, String error, long durationMs) {
+        synchronized (statusLock) {
+            lastOutcome = outcome;
+            lastError = error == null ? null : truncate(error, 200);
+            lastRequestDurationMs = Math.max(0, durationMs);
+            if (outcome == LlmClusterStatus.Outcome.SUCCESS) {
+                consecutiveFailures = 0;
+                failureWaitMs = 0L;
+                retryWaitMs = 0L;
+                lastSuccessAt = System.currentTimeMillis();
+            } else {
+                consecutiveFailures++;
+                long backoffMs = failureBackoffMs(consecutiveFailures);
+                // Measured from the dispatch, so it covers the time the failed
+                // request itself took.
+                failureWaitMs = lastRequestDurationMs + backoffMs;
+                retryWaitMs = backoffMs;
+                LOG.warn("LLM clustering: waiting {} seconds before the next request after {} failed "
+                        + "request(s) in a row", backoffMs / 1000, consecutiveFailures);
+            }
+            return consecutiveFailures;
+        }
+    }
+
+    /** 1 minute after the first failure, doubling up to 15 minutes. */
+    static long failureBackoffMs(int failuresInARow) {
+        int doublings = Math.min(Math.max(0, failuresInARow - 1), 10);
+        return Math.min(FAILURE_BACKOFF_MS << doublings, MAX_FAILURE_BACKOFF_MS);
+    }
+
+    void setOnDestroyed(Runnable onDestroyed) {
+        this.onDestroyed = onDestroyed;
+    }
+
+    private void warnIfSlow(long durationMs, int alarmsInRequest) {
+        if (durationMs >= requestTimeoutSeconds * 1000L * LlmClusterStatus.NEAR_TIMEOUT_RATIO) {
+            LOG.warn("LLM clustering request with {} alarms took {} seconds, close to the {} second "
+                    + "timeout. Increase the timeout or lower the maximum alarms under \"Request "
+                    + "limits\" before requests start to fail.",
+                    alarmsInRequest, durationMs / 1000, requestTimeoutSeconds);
+        }
+        if (durationMs > clusterRequestIntervalMs) {
+            LOG.warn("LLM clustering request took {} seconds, longer than the {} second re-cluster "
+                    + "interval; clustering runs less often than configured.",
+                    durationMs / 1000, clusterRequestIntervalMs / 1000);
+        }
+    }
+
+    public LlmClusterStatus getStatus() {
+        synchronized (statusLock) {
+            return new LlmClusterStatus(requestInFlight.get(), lastRequestStartedAt, lastRequestDurationMs,
+                    lastOutcome, lastError, lastSuccessAt, consecutiveFailures, activeAlarms,
+                    alarmsInLastRequest, alarmsOmitted, requestTimeoutSeconds, maxAlarmsPerRequest,
+                    maxOutputTokens, clusterRequestIntervalMs, retryWaitMs);
+        }
+    }
+
+    /**
+     * @return true when the model stopped because it ran out of output tokens
+     *         ({@code finish_reason} of {@code length}), false otherwise or when
+     *         the response cannot be read
+     */
+    static boolean isTruncated(String json, ObjectMapper om) {
+        try {
+            JsonNode choices = om.readTree(json).path("choices");
+            return choices.isArray() && !choices.isEmpty()
+                    && "length".equals(choices.get(0).path("finish_reason").asText(""));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static String truncatedMessage(int alarmsInRequest, int maxOutputTokens) {
+        String limit = maxOutputTokens > LlmEngineFactory.NO_MAX_OUTPUT_TOKENS
+                ? "the maximum output tokens (" + maxOutputTokens + ")"
+                : "the model's own output limit";
+        String fix = maxOutputTokens > LlmEngineFactory.NO_MAX_OUTPUT_TOKENS
+                ? "Raise the maximum output tokens (0 for no limit) or lower the maximum alarms"
+                : "Lower the maximum alarms";
+        return String.format("LLM clustering answer for %d alarms was cut off at %s; no new grouping "
+                + "was applied. %s under \"Request limits\" in the ALEC LLM-based clustering settings.",
+                alarmsInRequest, limit, fix);
+    }
+
+    static String timeoutMessage(int alarmsInRequest, int requestTimeoutSeconds) {
+        return String.format("LLM clustering request with %d alarms timed out after %d seconds; no new "
+                + "grouping was applied. Increase the timeout or lower the maximum alarms under "
+                + "\"Request limits\" in the ALEC LLM-based clustering settings.",
+                alarmsInRequest, requestTimeoutSeconds);
     }
 
     // Retained for tests / callers that parse-and-resolve in one step.
@@ -342,7 +623,21 @@ public class LlmClusterEngine extends AbstractClusterEngine {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
+        final Runnable callback = onDestroyed;
+        onDestroyed = null;
+        if (callback != null) {
+            callback.run();
+        }
+        // Abort a request that is still on the wire: a replaced engine would
+        // otherwise keep the LLM server busy until the timeout, delaying the
+        // engine that replaced it.
+        final Call call = currentCall;
+        if (call != null) {
+            call.cancel();
+        }
         httpExecutor.shutdownNow();
+        deadlineExecutor.shutdownNow();
         try {
             httpClient.dispatcher().executorService().shutdown();
             httpClient.connectionPool().evictAll();
@@ -365,7 +660,9 @@ public class LlmClusterEngine extends AbstractClusterEngine {
                             String model, ObjectMapper om) throws IOException {
         ObjectNode root = om.createObjectNode();
         root.put("model", model);
-        root.put("max_tokens", MAX_TOKENS);
+        if (maxOutputTokens > LlmEngineFactory.NO_MAX_OUTPUT_TOKENS) {
+            root.put("max_tokens", maxOutputTokens);
+        }
 
         ArrayNode messages = root.putArray("messages");
         ObjectNode sysMsg = messages.addObject();

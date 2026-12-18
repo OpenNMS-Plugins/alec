@@ -17,6 +17,12 @@ export type TEngine = {
 	// operator-editable clustering prompt.
 	clusterFrequencyMs?: number | null
 	clusterPrompt?: string | null
+	// LLM-based clustering engine: seconds to wait for one clustering answer,
+	// the most alarms sent in one request, and the output token limit sent
+	// with it (0 = none).
+	requestTimeoutSeconds?: number | null
+	maxAlarmsPerRequest?: number | null
+	maxOutputTokens?: number | null
 }
 
 // Server-returned shape of the LLM integration config (GET /alec/llm/configuration).
@@ -48,6 +54,12 @@ export type TLLMConfigStatus = {
 	// Shared "LLM Setup" token budgets (0 = unlimited).
 	dailyTokenLimit: number
 	monthlyTokenLimit: number
+	// Root cause analysis request limits: seconds to wait for an answer, and
+	// the output token limit sent with a request (0 = none).
+	rcaRequestTimeoutSeconds?: number
+	rcaMaxOutputTokens?: number
+	// Seconds "Validate key" waits for the model's answer (default 30).
+	validationTimeoutSeconds?: number
 	apiKeyPresent: boolean
 	// True when the stored endpoint/model/key is exactly the combination that
 	// last passed "Validate key" (the server keeps that record; the UI cannot
@@ -73,6 +85,10 @@ export type TLLMConfigRequest = {
 	// Shared "LLM Setup" token budgets (0 = unlimited).
 	dailyTokenLimit?: number
 	monthlyTokenLimit?: number
+	rcaRequestTimeoutSeconds?: number
+	rcaMaxOutputTokens?: number
+	// Seconds "Validate key" waits for the model's answer (default 30).
+	validationTimeoutSeconds?: number
 	apiKey?: string
 	clearApiKey?: boolean
 }
@@ -87,6 +103,19 @@ export type TLLMValidationResult = {
 
 // GET /alec/llm/budget — shared token-budget status. `blocked` means the daily
 // or monthly cap is reached and ALEC has paused LLM requests; `reason` explains.
+export type TClusterStatus = {
+	requestInFlight: boolean
+	lastOutcome: 'NONE' | 'SUCCESS' | 'TIMEOUT' | 'TRUNCATED' | 'HTTP_ERROR' | 'ERROR'
+	lastRequestDurationMs: number
+	consecutiveFailures: number
+	activeAlarms: number
+	alarmsInLastRequest: number
+	alarmsOmitted: number
+	retryWaitMs: number
+	nextRequestNotBefore: number
+	warnings: string[]
+}
+
 export type TLLMBudget = {
 	dailyLimit: number
 	dailyUsed: number

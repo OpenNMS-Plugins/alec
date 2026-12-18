@@ -308,7 +308,14 @@ test('Save sends clustering frequency + prompt for the LLM engine', async () => 
 	// A stored, validated, unchanged setup needs no re-validation.
 	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
 	wrapper.vm.engineName = CONST.ENGINE_LLM
-	wrapper.vm.clusterFrequencyOption = { label: 'Every 15 minutes', value: 900000 }
+	wrapper.vm.clusterIntervalSeconds = '20'
+	await wrapper.vm.$nextTick()
+	expect(wrapper.find('[data-test="llm-cluster-frequency-error"]').text()).toContain('between 30 and 86400')
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect(store.setEngineInfo).not.toHaveBeenCalled()
+
+	wrapper.vm.clusterIntervalSeconds = '900'
 	await wrapper.vm.$nextTick()
 	await wrapper.find('[data-test="save-btn"]').trigger('click')
 	await flushPromises()
@@ -317,6 +324,104 @@ test('Save sends clustering frequency + prompt for the LLM engine', async () => 
 	expect(args[0]).toBe(CONST.ENGINE_LLM)
 	expect(args[2].clusterFrequencyMs).toBe(900000)
 	expect(typeof args[2].clusterPrompt).toBe('string')
+})
+
+test('Save sends the request timeout and alarm cap for the LLM engine', async () => {
+	const { wrapper, store } = buildWrapper()
+	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
+	wrapper.vm.engineName = CONST.ENGINE_LLM
+	await wrapper.vm.$nextTick()
+	// Defaults are shown until the operator changes them.
+	expect(wrapper.vm.clusterRequestTimeoutSeconds).toBe(120)
+	expect(wrapper.vm.clusterMaxAlarmsPerRequest).toBe(200)
+	// No output token limit by default.
+	expect(wrapper.vm.clusterMaxOutputTokens).toBe(0)
+	expect(wrapper.vm.clusterMaxOutputTokensError).toBeUndefined()
+
+	wrapper.vm.clusterMaxOutputTokens = '8192'
+	wrapper.vm.clusterRequestTimeoutSeconds = '300'
+	wrapper.vm.clusterMaxAlarmsPerRequest = '50'
+	await wrapper.vm.$nextTick()
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+
+	const args = (store.setEngineInfo as any).mock.calls[0]
+	expect(args[2].requestTimeoutSeconds).toBe(300)
+	expect(args[2].maxAlarmsPerRequest).toBe(50)
+	expect(args[2].maxOutputTokens).toBe(8192)
+})
+
+test('Save sends the root cause analysis request limits and blocks out-of-range values', async () => {
+	const { wrapper, store } = buildWrapper()
+	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
+	await wrapper.vm.$nextTick()
+	expect(wrapper.vm.rcaRequestTimeoutSeconds).toBe(120)
+	expect(wrapper.vm.rcaMaxOutputTokens).toBe(0)
+
+	wrapper.vm.rcaRequestTimeoutSeconds = '5'
+	wrapper.vm.rcaMaxOutputTokens = '100'
+	await wrapper.vm.$nextTick()
+	expect(wrapper.find('[data-test="llm-rca-request-timeout-error"]').text()).toContain('between 10 and 900')
+	expect(wrapper.find('[data-test="llm-rca-max-output-tokens-error"]').text()).toContain('Enter 0 for no limit')
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect(store.setLLMConfig).not.toHaveBeenCalled()
+	expect(wrapper.vm.isError).toBe(true)
+
+	wrapper.vm.rcaRequestTimeoutSeconds = '300'
+	wrapper.vm.rcaMaxOutputTokens = '8192'
+	await wrapper.vm.$nextTick()
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	const request = (store.setLLMConfig as any).mock.calls[0][0]
+	expect(request.rcaRequestTimeoutSeconds).toBe(300)
+	expect(request.rcaMaxOutputTokens).toBe(8192)
+})
+
+test('Save is blocked while the LLM request timeout or alarm cap is out of range', async () => {
+	const { wrapper, store } = buildWrapper()
+	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
+	wrapper.vm.engineName = CONST.ENGINE_LLM
+	wrapper.vm.clusterRequestTimeoutSeconds = '5'
+	wrapper.vm.clusterMaxAlarmsPerRequest = '5000'
+	await wrapper.vm.$nextTick()
+
+	expect(wrapper.vm.clusterRequestTimeoutError).toContain('between 10 and 900')
+	expect(wrapper.vm.clusterMaxAlarmsError).toContain('between 10 and 1000')
+	expect(wrapper.find('[data-test="llm-cluster-request-timeout-error"]').text()).toContain('between 10 and 900')
+	expect(wrapper.find('[data-test="llm-cluster-max-alarms-error"]').text()).toContain('between 10 and 1000')
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect(store.setEngineInfo).not.toHaveBeenCalled()
+	expect(store.setLLMConfig).not.toHaveBeenCalled()
+	expect(wrapper.vm.isError).toBe(true)
+
+	// The output token limit accepts 0 (none) or a value in range.
+	for (const bad of ['100', '-1', '', '300000', '512.5']) {
+		wrapper.vm.clusterMaxOutputTokens = bad
+		await wrapper.vm.$nextTick()
+		expect(wrapper.vm.clusterMaxOutputTokensError).toContain('Enter 0 for no limit')
+	}
+	expect(wrapper.find('[data-test="llm-cluster-max-output-tokens-error"]').exists()).toBe(true)
+	for (const good of ['0', '256', '200000']) {
+		wrapper.vm.clusterMaxOutputTokens = good
+		await wrapper.vm.$nextTick()
+		expect(wrapper.vm.clusterMaxOutputTokensError).toBeUndefined()
+	}
+
+	// A fractional or empty value is rejected too; an in-range one clears it.
+	wrapper.vm.clusterRequestTimeoutSeconds = '12.5'
+	wrapper.vm.clusterMaxAlarmsPerRequest = ''
+	await wrapper.vm.$nextTick()
+	expect(wrapper.vm.clusterRequestTimeoutError).toBeTruthy()
+	expect(wrapper.vm.clusterMaxAlarmsError).toBeTruthy()
+	wrapper.vm.clusterRequestTimeoutSeconds = '900'
+	wrapper.vm.clusterMaxAlarmsPerRequest = '10'
+	await wrapper.vm.$nextTick()
+	expect(wrapper.vm.clusterRequestTimeoutError).toBeUndefined()
+	expect(wrapper.vm.clusterMaxAlarmsError).toBeUndefined()
+	expect(wrapper.find('[data-test="llm-cluster-request-timeout-error"]').exists()).toBe(false)
+	expect(wrapper.find('[data-test="llm-cluster-max-alarms-error"]').exists()).toBe(false)
 })
 
 test('Hellinger checkbox defaults to checked on a fresh system (no saved config)', () => {
@@ -613,6 +718,9 @@ test('Save sends new API key + enabled flag when both provided', async () => {
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: '',
 		apiKey: 'sk-ant-new-key'
 	})
@@ -634,6 +742,9 @@ test('Save omits apiKey when the input is blank so server preserves stored key',
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: ''
 	})
 })
@@ -660,6 +771,9 @@ test('Clear Key sends clearApiKey=true and forces enabled=false', async () => {
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: '',
 		clearApiKey: true
 	})
@@ -688,6 +802,9 @@ test('Auto-evaluate checkbox is exposed, defaults to true, and rides along on Sa
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: '',
 		apiKey: 'sk-ant-fresh'
 	})
@@ -773,6 +890,9 @@ test('Endpoint + model inputs are exposed and custom values ride along on Save',
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: '',
 		apiKey: 'sk-openai-test'
 	})
@@ -926,6 +1046,9 @@ test('System prompt textarea is exposed and a custom prompt rides along on Save'
 		defaultModel: '',
 		dailyTokenLimit: 0,
 		monthlyTokenLimit: 0,
+		rcaRequestTimeoutSeconds: 120,
+		rcaMaxOutputTokens: 0,
+		validationTimeoutSeconds: 30,
 		systemPrompt: 'You are an ACME network expert.',
 		apiKey: 'sk-ant-fresh'
 	})
@@ -952,6 +1075,34 @@ test('Reset-to-default repopulates the prompt and disables once at the default',
 	expect(wrapper.vm.llmSystemPrompt).toBe('DEFAULT PROMPT TEXT')
 	// ...and there's now nothing to reset.
 	expect(wrapper.vm.llmSystemPromptIsCustom).toBe(false)
+})
+
+test('Validation timeout is sent with the probe, saved, and range checked', async () => {
+	const { wrapper, store } = buildWrapper()
+	seedValidatedStore(wrapper, store, 'https://api.anthropic.com/v1/', 'claude-sonnet-4-6')
+	const spy = vi
+		.spyOn(AlecService, 'validateLLMConfig')
+		.mockResolvedValue({ ok: true, message: 'Success — reachable' })
+	await wrapper.vm.$nextTick()
+	expect(wrapper.vm.llmValidationTimeoutSeconds).toBe(30)
+
+	wrapper.vm.llmValidationTimeoutSeconds = '5'
+	await wrapper.vm.$nextTick()
+	expect(wrapper.find('[data-test="llm-validation-timeout-error"]').text()).toContain('between 10 and 900')
+	await wrapper.vm.validateLlm()
+	expect(spy).not.toHaveBeenCalled()
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect(store.setLLMConfig).not.toHaveBeenCalled()
+
+	wrapper.vm.llmValidationTimeoutSeconds = '240'
+	await wrapper.vm.$nextTick()
+	await wrapper.vm.validateLlm()
+	await flushPromises()
+	expect(spy.mock.calls[0][0]).toMatchObject({ validationTimeoutSeconds: 240 })
+	await wrapper.find('[data-test="save-btn"]').trigger('click')
+	await flushPromises()
+	expect((store.setLLMConfig as any).mock.calls[0][0].validationTimeoutSeconds).toBe(240)
 })
 
 test('Validate button calls the service with form values and shows the result', async () => {

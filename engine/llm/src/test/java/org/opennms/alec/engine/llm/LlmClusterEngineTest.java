@@ -136,7 +136,12 @@ public class LlmClusterEngineTest {
         AlarmInSpaceTime ait = makeAlarm("a1", 1L);
         String body = engine.buildRequestBody(Collections.singletonList(ait), null, MODEL, om);
         JsonNode root = om.readTree(body);
-        assertThat(root.get("max_tokens").asInt(), equalTo(LlmClusterEngine.MAX_TOKENS));
+        // No output limit by default: max_tokens is left to the model.
+        assertThat(root.has("max_tokens"), equalTo(false));
+
+        LlmClusterEngine capped = new LlmClusterEngine(new MetricRegistry(), kvStore, om, null, 120, 200, 8192);
+        JsonNode cappedRoot = om.readTree(capped.buildRequestBody(Collections.singletonList(ait), null, MODEL, om));
+        assertThat(cappedRoot.get("max_tokens").asInt(), equalTo(8192));
     }
 
     // -------------------------------------------------------------------------
@@ -317,6 +322,86 @@ public class LlmClusterEngineTest {
         assertThat(cfg.model, equalTo("model-x"));
         assertThat(cfg.dailyTokenLimit, equalTo(1000L));
         assertThat(cfg.monthlyTokenLimit, equalTo(5000L));
+    }
+
+    // -------------------------------------------------------------------------
+    // Request timeout and per-request alarm cap
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void defaultsApplyWhenTimeoutAndCapAreNotGiven() {
+        assertThat(engine.getRequestTimeoutSeconds(),
+                equalTo(LlmEngineFactory.DEFAULT_REQUEST_TIMEOUT_SECONDS));
+        assertThat(engine.getMaxAlarmsPerRequest(),
+                equalTo(LlmEngineFactory.DEFAULT_MAX_ALARMS_PER_REQUEST));
+    }
+
+    @Test
+    public void statusCountsFailuresInARowAndResetsOnSuccess() {
+        assertThat(engine.getStatus().getLastOutcome(), equalTo(LlmClusterStatus.Outcome.NONE));
+
+        assertThat(engine.recordOutcome(LlmClusterStatus.Outcome.TIMEOUT, "timeout", 120_000), equalTo(1));
+        assertThat(engine.recordOutcome(LlmClusterStatus.Outcome.HTTP_ERROR, "HTTP 503", 800), equalTo(2));
+        LlmClusterStatus failing = engine.getStatus();
+        assertThat(failing.getConsecutiveFailures(), equalTo(2));
+        assertThat(failing.getLastOutcome(), equalTo(LlmClusterStatus.Outcome.HTTP_ERROR));
+        assertThat(failing.getLastError(), equalTo("HTTP 503"));
+        assertThat(failing.getWarnings().size(), equalTo(1));
+
+        assertThat(engine.recordOutcome(LlmClusterStatus.Outcome.SUCCESS, null, 4_000), equalTo(0));
+        LlmClusterStatus healthy = engine.getStatus();
+        assertThat(healthy.getConsecutiveFailures(), equalTo(0));
+        assertThat(healthy.getLastRequestDurationMs(), equalTo(4_000L));
+        assertThat(healthy.getWarnings().size(), equalTo(0));
+    }
+
+    @Test
+    public void answerCutOffAtTheTokenLimitIsDetected() {
+        assertThat(LlmClusterEngine.isTruncated(
+                "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{}}]}", om), equalTo(true));
+        assertThat(LlmClusterEngine.isTruncated(
+                "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{}}]}", om), equalTo(false));
+        assertThat(LlmClusterEngine.isTruncated(groupAlarmsResponse("[\"1\",\"2\"]"), om), equalTo(false));
+        assertThat(LlmClusterEngine.isTruncated("not json", om), equalTo(false));
+
+        assertThat(LlmClusterEngine.truncatedMessage(200, 4096),
+                containsString("cut off at the maximum output tokens (4096)"));
+        assertThat(LlmClusterEngine.truncatedMessage(200, 0), containsString("model's own output limit"));
+    }
+
+    @Test
+    public void configuredTimeoutAndCapAreUsed() {
+        LlmClusterEngine configured =
+                new LlmClusterEngine(new MetricRegistry(), kvStore, om, null, 300, 50, 0);
+        assertThat(configured.getRequestTimeoutSeconds(), equalTo(300));
+        assertThat(configured.getMaxAlarmsPerRequest(), equalTo(50));
+    }
+
+    @Test
+    public void capKeepsTheMostRecentAlarms() {
+        Map<String, AlarmInSpaceTime> alarms = new HashMap<>();
+        for (int i = 1; i <= 5; i++) {
+            AlarmInSpaceTime alarm = makeAlarm("a" + i, i);
+            when(alarm.getAlarm().getTime()).thenReturn(i * 1000L);
+            alarms.put("a" + i, alarm);
+        }
+        Map<String, AlarmInSpaceTime> selected = LlmClusterEngine.selectAlarmsForRequest(alarms, 2);
+        assertThat(selected.keySet(), equalTo(new java.util.LinkedHashSet<>(java.util.Arrays.asList("a5", "a4"))));
+    }
+
+    @Test
+    public void capLeavesASmallerAlarmSetUntouched() {
+        Map<String, AlarmInSpaceTime> alarms = new HashMap<>();
+        alarms.put("a1", makeAlarm("a1", 1L));
+        assertThat(LlmClusterEngine.selectAlarmsForRequest(alarms, 2), equalTo(alarms));
+    }
+
+    @Test
+    public void timeoutMessageNamesTheLimitAndTheSettings() {
+        String message = LlmClusterEngine.timeoutMessage(200, 120);
+        assertThat(message, containsString("200 alarms"));
+        assertThat(message, containsString("120 seconds"));
+        assertThat(message, containsString("Request limits"));
     }
 
     // -------------------------------------------------------------------------

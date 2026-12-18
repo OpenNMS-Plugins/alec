@@ -115,6 +115,68 @@ public class LlmRestImplTest {
     }
 
     @Test
+    public void mergeKeepsStoredRcaLimitsWhenTheRequestOmitsThemAndDefaultsOtherwise() {
+        LlmConfig fresh = LlmRestImpl.merge(null, LlmConfigImpl.newBuilder().build());
+        assertThat(fresh.getRcaRequestTimeoutSeconds(),
+                equalTo(LlmConfigImpl.DEFAULT_RCA_REQUEST_TIMEOUT_SECONDS));
+        assertThat(fresh.getRcaMaxOutputTokens(), equalTo(LlmConfigImpl.DEFAULT_RCA_MAX_OUTPUT_TOKENS));
+
+        LlmConfig existing = LlmConfigImpl.newBuilder()
+                .rcaRequestTimeoutSeconds(300).rcaMaxOutputTokens(8192).build();
+        LlmConfig kept = LlmRestImpl.merge(existing, LlmConfigImpl.newBuilder().enabled(false).build());
+        assertThat(kept.getRcaRequestTimeoutSeconds(), equalTo(300));
+        assertThat(kept.getRcaMaxOutputTokens(), equalTo(8192));
+
+        LlmConfig changed = LlmRestImpl.merge(existing, LlmConfigImpl.newBuilder()
+                .rcaRequestTimeoutSeconds(60).rcaMaxOutputTokens(0).build());
+        assertThat(changed.getRcaRequestTimeoutSeconds(), equalTo(60));
+        assertThat(changed.getRcaMaxOutputTokens(), equalTo(0));
+    }
+
+    @Test
+    public void validationTimeoutDefaultsIsKeptAndIsRangeChecked() {
+        LlmConfig fresh = LlmRestImpl.merge(null, LlmConfigImpl.newBuilder().enabled(false).build());
+        assertThat(fresh.getValidationTimeoutSeconds(), equalTo(30));
+
+        LlmConfig existing = LlmConfigImpl.newBuilder().validationTimeoutSeconds(240).build();
+        assertThat(LlmRestImpl.merge(existing, LlmConfigImpl.newBuilder().enabled(false).build())
+                .getValidationTimeoutSeconds(), equalTo(240));
+        assertThat(LlmRestImpl.merge(existing, LlmConfigImpl.newBuilder().validationTimeoutSeconds(60).build())
+                .getValidationTimeoutSeconds(), equalTo(60));
+        assertThat(org.opennms.alec.data.LlmConfigStatus.from(existing).getValidationTimeoutSeconds(), equalTo(240));
+        assertThat(org.opennms.alec.data.LlmConfigStatus.from(null).getValidationTimeoutSeconds(), equalTo(30));
+
+        LlmRestImpl rest = new LlmRestImpl(store(null, null));
+        try (javax.ws.rs.core.Response resp = rest.setConfiguration(
+                LlmConfigImpl.newBuilder().validationTimeoutSeconds(901).build())) {
+            assertThat(resp.getStatus(), is(400));
+            assertThat((String) resp.getEntity(),
+                    equalTo("validationTimeoutSeconds must be between 10 and 900"));
+        }
+    }
+
+    @Test
+    public void outOfRangeRcaLimitsAreRejectedAndNothingIsPersisted() {
+        org.opennms.integration.api.v1.distributed.KeyValueStore<String> kv = store(null, null);
+        LlmRestImpl rest = new LlmRestImpl(kv);
+        try (javax.ws.rs.core.Response resp = rest.setConfiguration(
+                LlmConfigImpl.newBuilder().rcaRequestTimeoutSeconds(5).build())) {
+            assertThat(resp.getStatus(), is(400));
+            assertThat((String) resp.getEntity(),
+                    equalTo("rcaRequestTimeoutSeconds must be between 10 and 900"));
+        }
+        try (javax.ws.rs.core.Response resp = rest.setConfiguration(
+                LlmConfigImpl.newBuilder().rcaMaxOutputTokens(100).build())) {
+            assertThat(resp.getStatus(), is(400));
+            assertThat((String) resp.getEntity(),
+                    equalTo("rcaMaxOutputTokens must be 0 (no limit) or between 256 and 200000"));
+        }
+        org.mockito.Mockito.verify(kv, org.mockito.Mockito.never()).putAsync(
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
     public void mergePartialRequestPreservesEndpointModelAndPrompt() {
         // A partial POST like {"enabled":true} must not silently wipe the
         // stored endpoint/model/prompt/defaults.

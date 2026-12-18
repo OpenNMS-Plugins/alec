@@ -51,7 +51,7 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
  */
 @JsonDeserialize(builder = SuggestionRecord.Builder.class)
 @JsonPropertyOrder({"situationId", "status", "rootCauses", "resolutions",
-        "requestedAt", "completedAt", "error", "model"})
+        "requestedAt", "completedAt", "error", "model", "attempts"})
 public final class SuggestionRecord {
 
     public static final String STATUS_PENDING = "pending";
@@ -66,8 +66,12 @@ public final class SuggestionRecord {
     private final Long completedAt;
     private final String error;
     private final String model;
+    // Consecutive attempts for this situation, this one included. 0 in records
+    // written before the count existed.
+    private final int attempts;
 
     private SuggestionRecord(Builder b) {
+        this.attempts = b.attempts;
         this.situationId = b.situationId;
         this.status = b.status;
         this.rootCauses = b.rootCauses == null ? Collections.emptyList() : List.copyOf(b.rootCauses);
@@ -110,6 +114,10 @@ public final class SuggestionRecord {
         return model;
     }
 
+    public int getAttempts() {
+        return attempts;
+    }
+
     public static Builder newBuilder() {
         return new Builder();
     }
@@ -125,6 +133,7 @@ public final class SuggestionRecord {
         private Long completedAt;
         private String error;
         private String model;
+        private int attempts;
 
         private Builder() {
         }
@@ -166,6 +175,11 @@ public final class SuggestionRecord {
 
         public Builder model(String v) {
             model = v;
+            return this;
+        }
+
+        public Builder attempts(int v) {
+            attempts = v;
             return this;
         }
 
