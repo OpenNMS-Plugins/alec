@@ -67,6 +67,9 @@ public class LlmClusterEngineHttpTest {
     private static final String GROUPED = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":"
             + "{\"tool_calls\":[{\"function\":{\"name\":\"group_alarms\",\"arguments\":"
             + "\"{\\\"groups\\\":[{\\\"alarm_ids\\\":[\\\"a1\\\",\\\"a2\\\"]}]}\"}}]}}]}";
+    private static final String NUMBERED = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":"
+            + "{\"tool_calls\":[{\"function\":{\"name\":\"group_alarms\",\"arguments\":"
+            + "\"{\\\"groups\\\":[{\\\"alarm_numbers\\\":[1,2,7]}]}\"}}]}}]}";
     private static final String CUT_OFF = "{\"choices\":[{\"finish_reason\":\"length\",\"message\":"
             + "{\"tool_calls\":[{\"function\":{\"name\":\"group_alarms\",\"arguments\":"
             + "\"{\\\"groups\\\":[{\\\"alarm_ids\\\":[\\\"a1\"}}]}}]}";
@@ -79,13 +82,14 @@ public class LlmClusterEngineHttpTest {
     private volatile int status = 200;
     private volatile String answer = GROUPED;
     private volatile boolean hold = false;
+    private volatile String lastRequestBody = "";
 
     @Before
     public void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             requests.incrementAndGet();
-            exchange.getRequestBody().readAllBytes();
+            lastRequestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             if (hold) {
                 try {
                     release.await(30, TimeUnit.SECONDS);
@@ -121,6 +125,47 @@ public class LlmClusterEngineHttpTest {
         assertThat(engine.getLatestGroups(), equalTo(List.of(Arrays.asList("a1", "a2"))));
         assertThat(engine.getStatus().getConsecutiveFailures(), equalTo(0));
         assertThat(engine.getStatus().isRequestInFlight(), equalTo(false));
+    }
+
+    @Test
+    public void answerOfAlarmNumbersIsMappedBackToAlarmIds() throws Exception {
+        answer = NUMBERED;
+        send();
+        awaitOutcome(Outcome.SUCCESS);
+        // 7 is not an alarm of the two-alarm request and is ignored.
+        assertThat(engine.getLatestGroups().size(), equalTo(1));
+        assertThat(new java.util.HashSet<>(engine.getLatestGroups().get(0)),
+                equalTo(new java.util.HashSet<>(Arrays.asList("a1", "a2"))));
+    }
+
+    @Test
+    public void alarmNumbersFollowTheOrderTheRequestListsTheAlarmsIn() throws Exception {
+        answer = NUMBERED.replace("[1,2,7]", "[4,2]");
+        engine.maybeStartClusteringRequest(System.currentTimeMillis() + TimeUnit.HOURS.toMillis(2),
+                alarms("key:c", "key:a", "key:d", "key:b", "key:e"), null, config());
+        awaitOutcome(Outcome.SUCCESS);
+
+        String userContent = om.readTree(lastRequestBody).path("messages").get(1).path("content").asText();
+        Map<Integer, String> idByNumber = new java.util.HashMap<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("- \\[#(\\d+)\\] \\[id: ([^\\]]+)\\]").matcher(userContent);
+        while (m.find()) {
+            idByNumber.put(Integer.valueOf(m.group(1)), m.group(2));
+        }
+        assertThat(idByNumber.size(), equalTo(5));
+        assertThat(engine.getLatestGroups(),
+                equalTo(List.of(Arrays.asList(idByNumber.get(4), idByNumber.get(2)))));
+    }
+
+    @Test
+    public void answerThatCountsFromZeroKeepsTheCurrentGrouping() throws Exception {
+        send();
+        awaitOutcome(Outcome.SUCCESS);
+        answer = NUMBERED.replace("[1,2,7]", "[0,1]");
+        send();
+        awaitOutcome(Outcome.ERROR);
+        assertThat(engine.getLatestGroups(), equalTo(List.of(Arrays.asList("a1", "a2"))));
+        assertThat(engine.getStatus().getWarnings().get(0), containsString("alarm numbers start at 1"));
     }
 
     @Test
@@ -275,8 +320,12 @@ public class LlmClusterEngineHttpTest {
     }
 
     private static Map<String, AlarmInSpaceTime> alarms() {
+        return alarms("a1", "a2");
+    }
+
+    private static Map<String, AlarmInSpaceTime> alarms(String... ids) {
         Map<String, AlarmInSpaceTime> alarms = new LinkedHashMap<>();
-        for (String id : Arrays.asList("a1", "a2")) {
+        for (String id : ids) {
             CEVertex v = mock(CEVertex.class);
             when(v.getNumericId()).thenReturn(1L);
             when(v.getId()).thenReturn("node-1");

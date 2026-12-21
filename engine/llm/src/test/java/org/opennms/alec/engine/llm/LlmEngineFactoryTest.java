@@ -62,8 +62,14 @@ public class LlmEngineFactoryTest {
     }
 
     @Test
-    public void clusterFrequencyMsDefaultIsOneHour() {
-        assertThat(factory.getClusterFrequencyMs(), equalTo(ONE_HOUR_MS));
+    public void clusterFrequencyMsDefaultIsFiveMinutes() {
+        assertThat(factory.getClusterFrequencyMs(), equalTo(300_000L));
+        LlmClusterEngine engine = factory.createEngine(new MetricRegistry());
+        try {
+            assertThat(engine.getClusterRequestIntervalMs(), equalTo(300_000L));
+        } finally {
+            engine.onDestroy();
+        }
     }
 
     @Test

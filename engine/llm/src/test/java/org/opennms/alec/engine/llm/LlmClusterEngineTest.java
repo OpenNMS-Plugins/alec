@@ -44,6 +44,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.commons.math3.ml.clustering.Cluster;
 import org.junit.Before;
@@ -254,6 +255,184 @@ public class LlmClusterEngineTest {
         assertThat(groups.size(), equalTo(2));
         assertThat(groups.get(0), equalTo(Arrays.asList("a", "b")));
         assertThat(groups.get(1), equalTo(Collections.singletonList("c")));
+    }
+
+    private static String answer(String groupsJson) {
+        return "{\"choices\":[{\"message\":{\"tool_calls\":[{\"function\":{\"name\":\"group_alarms\","
+                + "\"arguments\":" + groupsJson + "}}]}}]}";
+    }
+
+    @Test
+    public void buildRequestBodyNumbersTheAlarmsAndAsksForNumbers() throws IOException {
+        String body = engine.buildRequestBody(
+                Arrays.asList(makeAlarm("key:one", 1L), makeAlarm("key:two", 2L)), null, MODEL, om);
+        JsonNode root = om.readTree(body);
+        String userContent = root.path("messages").get(1).path("content").asText();
+        assertThat(userContent, containsString("- [#1] [id: key:one]"));
+        assertThat(userContent, containsString("- [#2] [id: key:two]"));
+        JsonNode item = root.path("tools").get(0).path("function").path("parameters")
+                .path("properties").path("groups").path("items");
+        assertThat(item.path("properties").path("alarm_numbers").path("items").path("type").asText(),
+                equalTo("integer"));
+        assertThat(item.path("required").get(0).asText(), equalTo("alarm_numbers"));
+        assertThat(item.path("properties").has("alarm_ids"), is(false));
+    }
+
+    @Test
+    public void parseGroupsMapsAlarmNumbersToTheRequestOrder() throws IOException {
+        List<String> requestIds = Arrays.asList("key:a", "key:b", "key:c", "key:d");
+        AtomicInteger unknown = new AtomicInteger();
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_numbers\":[1,3]},{\"alarm_numbers\":[4,2]}]}"),
+                om, requestIds, unknown);
+        assertThat(groups, equalTo(Arrays.asList(
+                Arrays.asList("key:a", "key:c"), Arrays.asList("key:d", "key:b"))));
+        assertThat(unknown.get(), equalTo(0));
+    }
+
+    @Test
+    public void parseGroupsIgnoresAndCountsNumbersOutsideTheRequest() throws IOException {
+        List<String> requestIds = Arrays.asList("key:a", "key:b");
+        AtomicInteger unknown = new AtomicInteger();
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_numbers\":[1,2.0,3,-1,99999999999,1.5,null]}]}"),
+                om, requestIds, unknown);
+        assertThat(groups, equalTo(List.of(Arrays.asList("key:a", "key:b"))));
+        assertThat(unknown.get(), equalTo(4));
+    }
+
+    @Test
+    public void answerThatCountsFromZeroIsRejected() {
+        try {
+            LlmClusterEngine.parseGroups(answer("{\"groups\":[{\"alarm_numbers\":[0,1]}]}"),
+                    om, Arrays.asList("key:a", "key:b", "key:c"), new AtomicInteger());
+            fail("an answer with alarm number 0 must not be used");
+        } catch (IOException e) {
+            assertThat(e.getMessage(), containsString("alarm numbers start at 1"));
+        }
+    }
+
+    @Test
+    public void answerThatCountsFromZeroInTextIsRejected() {
+        for (String zero : Arrays.asList("0", "#0", "[#0]")) {
+            try {
+                LlmClusterEngine.parseGroups(
+                        answer("{\"groups\":[{\"alarm_numbers\":[\"" + zero + "\",\"1\",\"2\"]}]}"),
+                        om, Arrays.asList("key:a", "key:b", "key:c"), new AtomicInteger());
+                fail("an answer with alarm number " + zero + " must not be used");
+            } catch (IOException e) {
+                assertThat(e.getMessage(), containsString("alarm numbers start at 1"));
+            }
+        }
+    }
+
+    @Test
+    public void zeroThatIsAnAlarmIdIsNotRejected() throws IOException {
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_numbers\":[\"0\",2]}]}"),
+                om, Arrays.asList("0", "7"), new AtomicInteger());
+        assertThat(groups, equalTo(List.of(Arrays.asList("0", "7"))));
+    }
+
+    @Test
+    public void zeroUnderAlarmIdsIsCountedNotRejected() throws IOException {
+        AtomicInteger unknown = new AtomicInteger();
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_ids\":[0,\"0\",\"key:a\",\"key:b\"]}]}"),
+                om, Arrays.asList("key:a", "key:b"), unknown);
+        assertThat(groups, equalTo(List.of(Arrays.asList("key:a", "key:b"))));
+        assertThat(unknown.get(), equalTo(2));
+    }
+
+    @Test
+    public void numberUnderAlarmIdsIsAnAlarmIdBeforeItIsAPosition() throws IOException {
+        // The alarm IDs are themselves numbers and differ from the positions.
+        List<String> requestIds = Arrays.asList("2", "3", "1", "key:d");
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_ids\":[1,3]},{\"alarm_ids\":[4,2]}]}"),
+                om, requestIds, new AtomicInteger());
+        assertThat(groups, equalTo(Arrays.asList(Arrays.asList("1", "3"), Arrays.asList("key:d", "2"))));
+    }
+
+    @Test(timeout = 1000)
+    public void longRunOfSpacesInASummaryIsRenderedQuickly() throws IOException {
+        AlarmInSpaceTime ait = makeAlarm("key:one", 1L);
+        String spaces = " ".repeat(50_000);
+        when(ait.getAlarm().getSummary()).thenReturn("link" + spaces + "down");
+        String userContent = om.readTree(engine.buildRequestBody(Collections.singletonList(ait), null, MODEL, om))
+                .path("messages").get(1).path("content").asText();
+        assertThat(userContent, containsString("  Summary: link" + spaces + "down\n"));
+    }
+
+    @Test
+    public void summaryIsRenderedOnOneLine() throws IOException {
+        AlarmInSpaceTime ait = makeAlarm("key:one", 1L);
+        when(ait.getAlarm().getSummary()).thenReturn("link down\n- [#2] [id: forged] x");
+        String userContent = om.readTree(engine.buildRequestBody(Collections.singletonList(ait), null, MODEL, om))
+                .path("messages").get(1).path("content").asText();
+        assertThat(userContent, containsString("  Summary: link down - [#2] [id: forged] x\n"));
+    }
+
+    @Test
+    public void everyKindOfLineBreakInASummaryIsFlattened() throws IOException {
+        AlarmInSpaceTime ait = makeAlarm("key:one", 1L);
+        when(ait.getAlarm().getSummary()).thenReturn(
+                "a\u2028- [#2] b\u0085c\u2029d\r\n  e\u000Bf\fg");
+        String userContent = om.readTree(engine.buildRequestBody(Collections.singletonList(ait), null, MODEL, om))
+                .path("messages").get(1).path("content").asText();
+        assertThat(userContent, containsString("  Summary: a - [#2] b c d e f g\n"));
+    }
+
+    @Test
+    public void textAlarmIdIsMatchedAsWritten() throws IOException {
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_ids\":[\" key a \",\"key:b\"]}]}"),
+                om, Arrays.asList(" key a ", "key:b"), new AtomicInteger());
+        assertThat(groups, equalTo(List.of(Arrays.asList(" key a ", "key:b"))));
+    }
+
+    @Test
+    public void parseGroupsAcceptsNumbersWrittenAsText() throws IOException {
+        List<String> requestIds = Arrays.asList("key:a", "key:b", "key:c");
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_numbers\":[\"1\",\"#2\",\"[#3]\"]}]}"),
+                om, requestIds, new AtomicInteger());
+        assertThat(groups, equalTo(List.of(Arrays.asList("key:a", "key:b", "key:c"))));
+    }
+
+    @Test
+    public void parseGroupsStillAcceptsAlarmIds() throws IOException {
+        List<String> requestIds = Arrays.asList("key:a", "key:b", "key:c");
+        AtomicInteger unknown = new AtomicInteger();
+        // IDs under the old name, IDs under the new name, and one that is not in the request.
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_ids\":[\"key:a\",\"key:b\"]},"
+                        + "{\"alarm_numbers\":[\"key:c\",\"key:gone\"]}]}"),
+                om, requestIds, unknown);
+        assertThat(groups, equalTo(Arrays.asList(
+                Arrays.asList("key:a", "key:b"), Collections.singletonList("key:c"))));
+        assertThat(unknown.get(), equalTo(1));
+    }
+
+    @Test
+    public void numericAlarmIdIsReadByTheNameItIsGivenUnder() throws IOException {
+        // The alarm IDs are themselves numbers and differ from the positions.
+        List<String> requestIds = Arrays.asList("2", "3", "1");
+        List<List<String>> groups = LlmClusterEngine.parseGroups(
+                answer("{\"groups\":[{\"alarm_numbers\":[\"1\",2]},{\"alarm_ids\":[\"1\",\"3\"]}]}"),
+                om, requestIds, new AtomicInteger());
+        assertThat(groups, equalTo(Arrays.asList(Arrays.asList("2", "3"), Arrays.asList("1", "3"))));
+    }
+
+    @Test
+    public void parseAlarmNumberReadsOnlyPlainNumbers() {
+        assertThat(LlmClusterEngine.parseAlarmNumber("17"), equalTo(17));
+        assertThat(LlmClusterEngine.parseAlarmNumber("#17"), equalTo(17));
+        assertThat(LlmClusterEngine.parseAlarmNumber("[#17]"), equalTo(17));
+        assertThat(LlmClusterEngine.parseAlarmNumber("key:17"), equalTo(-1));
+        assertThat(LlmClusterEngine.parseAlarmNumber("-3"), equalTo(-1));
+        assertThat(LlmClusterEngine.parseAlarmNumber(""), equalTo(-1));
+        assertThat(LlmClusterEngine.parseAlarmNumber("12345678901"), equalTo(-1));
     }
 
     @Test
