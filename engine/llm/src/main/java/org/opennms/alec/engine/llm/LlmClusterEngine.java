@@ -99,7 +99,7 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     static final int CONNECT_TIMEOUT_SECONDS = 5;
     static final int WRITE_TIMEOUT_SECONDS = 30;
     private static final long TIMEOUT_TOLERANCE_MS = 1000;
-    private static final Pattern LINE_BREAKS = Pattern.compile("[\\r\\n]+\\s*");
+    private static final Pattern LINE_BREAKS = Pattern.compile("\\R+\\s*");
     // The budget check caches its day/month totals and only re-scans the usage
     // store this often (or on a UTC period rollover). Without this, a full KV
     // scan on every tick — at the 1-minute frequency the UI offers — would be

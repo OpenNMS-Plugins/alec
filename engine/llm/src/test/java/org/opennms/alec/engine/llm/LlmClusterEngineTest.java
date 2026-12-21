@@ -374,6 +374,16 @@ public class LlmClusterEngineTest {
     }
 
     @Test
+    public void everyKindOfLineBreakInASummaryIsFlattened() throws IOException {
+        AlarmInSpaceTime ait = makeAlarm("key:one", 1L);
+        when(ait.getAlarm().getSummary()).thenReturn(
+                "a\u2028- [#2] b\u0085c\u2029d\r\n  e\u000Bf\fg");
+        String userContent = om.readTree(engine.buildRequestBody(Collections.singletonList(ait), null, MODEL, om))
+                .path("messages").get(1).path("content").asText();
+        assertThat(userContent, containsString("  Summary: a - [#2] b c d e f g\n"));
+    }
+
+    @Test
     public void textAlarmIdIsMatchedAsWritten() throws IOException {
         List<List<String>> groups = LlmClusterEngine.parseGroups(
                 answer("{\"groups\":[{\"alarm_ids\":[\" key a \",\"key:b\"]}]}"),
