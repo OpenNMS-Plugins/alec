@@ -52,6 +52,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.apache.commons.math3.ml.clustering.Cluster;
@@ -98,6 +99,7 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     static final int CONNECT_TIMEOUT_SECONDS = 5;
     static final int WRITE_TIMEOUT_SECONDS = 30;
     private static final long TIMEOUT_TOLERANCE_MS = 1000;
+    private static final Pattern LINE_BREAKS = Pattern.compile("[\\r\\n]+\\s*");
     // The budget check caches its day/month totals and only re-scans the usage
     // store this often (or on a UTC period rollover). Without this, a full KV
     // scan on every tick — at the 1-minute frequency the UI offers — would be
@@ -742,7 +744,7 @@ public class LlmClusterEngine extends AbstractClusterEngine {
             String summary = a.getSummary();
             if (summary != null && !summary.isEmpty()) {
                 // On one line, so alarm text cannot pass for another numbered alarm.
-                sb.append("  Summary: ").append(summary.replaceAll("\\s*[\\r\\n]+\\s*", " ")).append('\n');
+                sb.append("  Summary: ").append(LINE_BREAKS.matcher(summary).replaceAll(" ")).append('\n');
             }
         }
         return sb.toString();
@@ -818,6 +820,7 @@ public class LlmClusterEngine extends AbstractClusterEngine {
     static List<List<String>> parseGroups(String json, ObjectMapper om, List<String> requestIds,
                                           AtomicInteger unknown) throws IOException {
         Set<String> requestIdSet = new HashSet<>(requestIds);
+        AtomicInteger ambiguous = new AtomicInteger();
         JsonNode root = om.readTree(json);
         JsonNode choices = root.get("choices");
         if (choices == null || !choices.isArray() || choices.isEmpty()) {
@@ -858,55 +861,60 @@ public class LlmClusterEngine extends AbstractClusterEngine {
             List<String> g = new ArrayList<>();
             if (hasNumbers) {
                 for (JsonNode ref : numbers) {
-                    addReference(g, ref, true, requestIds, requestIdSet, unknown);
+                    addReference(g, ref, true, requestIds, requestIdSet, unknown, ambiguous);
                 }
             }
             if (hasIds) {
                 for (JsonNode ref : ids) {
-                    addReference(g, ref, false, requestIds, requestIdSet, unknown);
+                    addReference(g, ref, false, requestIds, requestIdSet, unknown, ambiguous);
                 }
             }
             result.add(g);
+        }
+        if (ambiguous.get() > 0) {
+            LOG.warn("LLM clustering: {} value(s) under {} were both an alarm number and an alarm ID "
+                    + "of the request; they were read as alarm numbers", ambiguous.get(), ALARM_NUMBERS);
         }
         return result;
     }
 
     /**
      * Add the alarm ID one element of an answer refers to. An element is an
-     * alarm number or an alarm ID; text that could be either is read as a
+     * alarm number or an alarm ID; one that could be either is read as a
      * number under {@code alarm_numbers} and as an ID under {@code alarm_ids}.
      */
     private static void addReference(List<String> group, JsonNode ref, boolean preferNumber,
                                      List<String> requestIds, Set<String> requestIdSet,
-                                     AtomicInteger unknown) throws IOException {
+                                     AtomicInteger unknown, AtomicInteger ambiguous) throws IOException {
+        final String text;
+        final int number;
         if (ref.isNumber()) {
             // 2.0 is the number 2; 2.5 is no alarm.
             double value = ref.asDouble();
             boolean whole = value == Math.rint(value) && Math.abs(value) <= Integer.MAX_VALUE;
-            if (whole && (int) value == 0 && !requestIds.isEmpty()) {
-                // The request numbers alarms from 1. An answer that counts from
-                // 0 would put every alarm in the wrong place, so none of it is used.
-                throw new IOException("the answer used alarm number 0; alarm numbers start at 1");
-            }
-            String id = whole ? idForNumber((int) value, requestIds) : null;
-            if (id != null) {
-                group.add(id);
-            } else {
-                unknown.incrementAndGet();
-            }
+            text = ref.asText();
+            number = whole ? (int) value : -1;
+        } else if (ref.isTextual()) {
+            text = ref.asText();
+            number = parseAlarmNumber(text.trim());
+        } else {
             return;
         }
-        if (!ref.isTextual()) {
-            return;
-        }
-        String text = ref.asText();
-        String byNumber = idForNumber(parseAlarmNumber(text.trim()), requestIds);
+        String byNumber = idForNumber(number, requestIds);
+        boolean isId = requestIdSet.contains(text) || (requestIds.isEmpty() && ref.isTextual());
         if (preferNumber && byNumber != null) {
+            if (isId && ref.isTextual()) {
+                ambiguous.incrementAndGet();
+            }
             group.add(byNumber);
-        } else if (requestIds.isEmpty() || requestIdSet.contains(text)) {
+        } else if (isId) {
             group.add(text);
         } else if (byNumber != null) {
             group.add(byNumber);
+        } else if (preferNumber && number == 0 && !requestIds.isEmpty()) {
+            // The request numbers alarms from 1. An answer that counts from
+            // 0 would put every alarm in the wrong place, so none of it is used.
+            throw new IOException("the answer used alarm number 0; alarm numbers start at 1");
         } else {
             unknown.incrementAndGet();
         }
