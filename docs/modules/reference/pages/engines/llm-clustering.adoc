@@ -23,6 +23,10 @@ Instead of computing distances with DBSCAN, it periodically sends the current se
 As with xref:reference:llm-root-cause-analysis.adoc[Root Cause Analysis], the engine uses *function (tool) calling* to constrain the model's response to a schema-checked structure, and treats all alarm text as untrusted data rather than instructions — the primary defense against prompt injection.
 The model you choose must support tool/function calling.
 
+Each alarm in the request carries a short number in addition to its full alarm ID and details, and the model answers with those numbers, which ALEC maps back to the alarms.
+This keeps the answer short: the model does not copy long alarm IDs back, which matters most for a self-hosted model, where generating the answer takes most of the time.
+An answer that uses the alarm IDs is still accepted.
+
 == Enable and configure
 
 The LLM clustering engine requires a validated LLM setup.
