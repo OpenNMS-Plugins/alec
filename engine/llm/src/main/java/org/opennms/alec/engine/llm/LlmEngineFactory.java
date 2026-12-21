@@ -36,8 +36,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 public class LlmEngineFactory implements EngineFactory {
 
-    // 1-hour default; overridden by EngineRestImpl when user saves config.
-    public static final long DEFAULT_CLUSTER_FREQUENCY_MS = 3_600_000L;
+    /** Five minutes, used when no interval is stored. */
+    public static final long DEFAULT_CLUSTER_FREQUENCY_MS = 300_000L;
     /** 30 seconds to one day. */
     public static final long MIN_CLUSTER_FREQUENCY_MS = 30_000L;
     public static final long MAX_CLUSTER_FREQUENCY_MS = 86_400_000L;
